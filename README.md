@@ -1,7 +1,7 @@
 # `urlpattern` — Pure Blood WHATWG URLPattern Parser, Compiler & Matcher
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/urlpattern@v0.1.0 --name urlpattern` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/urlpattern@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, zero-dependency implementation of the **WHATWG URLPattern API** in pure
@@ -169,6 +169,27 @@ assert route.test_parsed(req) == false
   IDNA label separators (`.`, `U+3002`, `U+FF0E`, `U+FF61`), forbidden host/domain code
   point checks, and full RFC 3492 Punycode encoding (`xn--...`) without embedding the
   full UTS #46 mapping table.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `urlpattern` 0.6.0 + `url` 2.5.9 using identical fixtures, identical FNV-1a 64-bit output checksums (`14429935276313047832`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 310-urlpattern Benchmark Workload (WHATWG URLPattern Compilation, `test()` Routing Matrix & `exec()` Group Extraction)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.597 ms/call | 7.448 ms/call | **Blood 12.47× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2200 KiB | 8016 KiB | -73% |
+| **Native ELF binary** (stripped release) | 333.8 KiB | 2057.4 KiB | -84% |
+| **Release build time** (cold) | 3.0s | 14.3s | 4.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.392 ms/call | 9.151 ms/call | **Blood 6.57× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 205.5 KiB / **72.5 KiB** | 1384.4 KiB / 448.9 KiB | -84% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 133.4 KiB / **56.1 KiB** | 1049.5 KiB / 384.7 KiB | -85% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0` (1.45s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 12.47× faster natively** (`0.597 ms` vs `7.448 ms`) and **Blood is 6.57× faster in WASM32** (-85% `Oz` gz), with `0 unsafe`, `caps: []`, -84% native ELF, and -73% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
