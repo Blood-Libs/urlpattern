@@ -1,0 +1,1559 @@
+/// Self-contained, linear-time Thompson NFA & PikeVM regular expression
+/// compiler and matcher specialized for WHATWG URLPattern components.
+///
+/// Features:
+/// - Compiles WHATWG `Vec<Part>` and ASCII inline `(regex)` patterns directly
+///   to compact bytecode (`Vec<NfaInst>` + `Vec<CharClass>`).
+/// - Supports literals, `.`, `^`, `$`, `\b`/`\B`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`,
+///   `\xHH`/`\uHHHH`/`\u{...}`, character classes `[...]`/`[^...]` with nested
+///   set operations (`--` difference, `&&` intersection, `~~` symmetric diff),
+///   non-capturing groups `(?:...)`, inline flags `(?i:...)`/`(?-i:...)`,
+///   alternation `|`, greedy & lazy quantifiers (`*`, `+`, `?`, `{n,m}` + `?`),
+///   and `ignore_case`.
+/// - Zero-allocation stack-bitset Thompson simulation (`nfa_test`) for NFAs
+///   up to 512 states (`@budget(max_heap_allocs: 0)` proven), plus bounded
+///   O(N * S) PikeVM capture extraction (`nfa_exec_into`) with exact leftmost-
+///   first greedy/lazy semantics (immune to catastrophic backtracking).
+namespace urlpattern
+
+// ---------------------------------------------------------------------------
+// 1. Character Class (24-byte Copy bitmap + Unicode shorthand flags)
+// ---------------------------------------------------------------------------
+
+priv const CC_NON_ASCII_ALL: u8 = 1u8
+priv const CC_NON_ASCII_WORD: u8 = 2u8
+priv const CC_NON_ASCII_SPACE: u8 = 4u8
+
+/// Compact representation of an ASCII/negated regular-expression character class.
+@derive(Copy, Eq, Show)
+pub struct CharClass {
+    pub lo: u64
+    pub hi: u64
+    pub non_ascii: u8
+}
+
+@inline
+pub fn CharClass.empty() -> CharClass {
+    CharClass { lo: 0u64, hi: 0u64, non_ascii: 0u8 }
+}
+
+@inline
+pub fn CharClass.add_ascii(c: CharClass, b: u8) -> CharClass {
+    if b < 64u8 {
+        CharClass { lo: c.lo | (1u64 << b.to_u64()), hi: c.hi, non_ascii: c.non_ascii }
+    } else if b < 128u8 {
+        CharClass { lo: c.lo, hi: c.hi | (1u64 << (b - 64u8).to_u64()), non_ascii: c.non_ascii }
+    } else {
+        c
+    }
+}
+
+@inline
+pub fn CharClass.add_ascii_range(c: CharClass, start: u8, end: u8) -> CharClass {
+    let cur: CharClass = c
+    let b: u64 = start.to_u64()
+    let hi_b: u64 = end.to_u64()
+    while b <= hi_b && b < 128u64 {
+        cur = cur.add_ascii(b.to_u8())
+        b += 1u64
+    }
+    cur
+}
+
+@inline
+pub fn CharClass.union(a: CharClass, b: CharClass) -> CharClass {
+    CharClass { lo: a.lo | b.lo, hi: a.hi | b.hi, non_ascii: a.non_ascii | b.non_ascii }
+}
+
+@inline
+pub fn CharClass.intersect(a: CharClass, b: CharClass) -> CharClass {
+    let na: u8 = if (a.non_ascii & CC_NON_ASCII_ALL) != 0u8 {
+        b.non_ascii
+    } else if (b.non_ascii & CC_NON_ASCII_ALL) != 0u8 {
+        a.non_ascii
+    } else {
+        a.non_ascii & b.non_ascii
+    }
+    CharClass { lo: a.lo & b.lo, hi: a.hi & b.hi, non_ascii: na }
+}
+
+@inline
+pub fn CharClass.difference(a: CharClass, b: CharClass) -> CharClass {
+    let na: u8 = if (b.non_ascii & CC_NON_ASCII_ALL) != 0u8 {
+        0u8
+    } else {
+        a.non_ascii & (~b.non_ascii)
+    }
+    CharClass { lo: a.lo & (~b.lo), hi: a.hi & (~b.hi), non_ascii: na }
+}
+
+@inline
+pub fn CharClass.sym_diff(a: CharClass, b: CharClass) -> CharClass {
+    CharClass { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi, non_ascii: a.non_ascii ^ b.non_ascii }
+}
+
+@inline
+pub fn CharClass.negate(c: CharClass) -> CharClass {
+    let na: u8 = if (c.non_ascii & CC_NON_ASCII_ALL) != 0u8 { 0u8 } else { CC_NON_ASCII_ALL }
+    CharClass { lo: ~c.lo, hi: ~c.hi, non_ascii: na }
+}
+
+@inline
+pub fn CharClass.fold_ascii_case(c: CharClass) -> CharClass {
+    // 'A'=65 (bit 1 of hi) .. 'Z'=90 (bit 26); 'a'=97 (bit 33) .. 'z'=122 (bit 58)
+    let upper: u64 = (c.hi >> 1u64) & 0x03FF_FFFFu64
+    let lower: u64 = (c.hi >> 33u64) & 0x03FF_FFFFu64
+    let both: u64 = upper | lower
+    CharClass {
+        lo: c.lo,
+        hi: c.hi | (both << 1u64) | (both << 33u64),
+        non_ascii: c.non_ascii,
+    }
+}
+
+@inline
+pub fn CharClass.matches_ascii(c: CharClass, b: u8) -> bool {
+    if b < 64u8 {
+        (c.lo & (1u64 << b.to_u64())) != 0u64
+    } else if b < 128u8 {
+        (c.hi & (1u64 << (b - 64u8).to_u64())) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline
+pub fn CharClass.matches_cp(c: CharClass, cp: u32) -> bool {
+    if cp < 128u32 {
+        return c.matches_ascii(cp.to_u8())
+    }
+    if (c.non_ascii & CC_NON_ASCII_ALL) != 0u8 {
+        return true
+    }
+    if (c.non_ascii & CC_NON_ASCII_WORD) != 0u8 && is_valid_name_codepoint(cp, false) {
+        return true
+    }
+    if (c.non_ascii & CC_NON_ASCII_SPACE) != 0u8 {
+        if cp == 0xA0u32 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32)
+            || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32
+            || cp == 0x205Fu32 || cp == 0x3000u32
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cc_digits() -> CharClass {
+    CharClass.empty().add_ascii_range(0x30u8, 0x39u8)
+}
+
+priv fn cc_word() -> CharClass {
+    let c: CharClass = CharClass.empty()
+        .add_ascii_range(0x30u8, 0x39u8)
+        .add_ascii_range(0x41u8, 0x5Au8)
+        .add_ascii_range(0x61u8, 0x7Au8)
+        .add_ascii(0x5Fu8)
+    CharClass { lo: c.lo, hi: c.hi, non_ascii: CC_NON_ASCII_WORD }
+}
+
+priv fn cc_space() -> CharClass {
+    let c: CharClass = CharClass.empty()
+        .add_ascii(0x09u8)
+        .add_ascii(0x0Au8)
+        .add_ascii(0x0Bu8)
+        .add_ascii(0x0Cu8)
+        .add_ascii(0x0Du8)
+        .add_ascii(0x20u8)
+    CharClass { lo: c.lo, hi: c.hi, non_ascii: CC_NON_ASCII_SPACE }
+}
+
+// ---------------------------------------------------------------------------
+// 2. NFA Bytecode Instructions
+// ---------------------------------------------------------------------------
+
+priv const OP_BYTE: u8 = 0u8
+priv const OP_BYTE_CI: u8 = 1u8
+priv const OP_ANY: u8 = 2u8
+priv const OP_NOT_DELIM: u8 = 3u8
+priv const OP_CLASS: u8 = 4u8
+priv const OP_SPLIT: u8 = 5u8
+priv const OP_JUMP: u8 = 6u8
+priv const OP_SAVE: u8 = 7u8
+priv const OP_ASSERT_START: u8 = 8u8
+priv const OP_ASSERT_END: u8 = 9u8
+priv const OP_ASSERT_WB: u8 = 10u8
+priv const OP_MATCH: u8 = 11u8
+
+priv const MAX_REPEAT_UNROLL: u64 = 128u64
+priv const MAX_NFA_STATES: u64 = 4096u64
+priv const STACK_NFA_STATES: u64 = 512u64
+priv const STACK_PIKE_STATES: u64 = 64u64
+priv const STACK_PIKE_GROUPS: u64 = 16u64
+
+/// A 12-byte NFA bytecode instruction.
+@derive(Copy, Eq, Show)
+pub struct NfaInst {
+    pub op: u8
+    pub a: u32
+    pub b: u32
+}
+
+/// A compiled Thompson/PikeVM NFA for a single URLPattern component.
+pub struct CompiledNfa {
+    pub insts: Vec<NfaInst>
+    pub classes: Vec<CharClass>
+    pub num_groups: u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Regex Parser -> NFA Compiler
+// ---------------------------------------------------------------------------
+
+priv struct RegexBuilder {
+    pub insts: Vec<NfaInst>
+    pub classes: Vec<CharClass>
+    pub num_groups: u64
+}
+
+priv fn rb_emit(mut rb: RegexBuilder, op: u8, a: u32, b: u32) -> u32 fails { Error } {
+    if rb.insts.len() >= MAX_NFA_STATES {
+        fail Error.RegexCompileError("pattern exceeds NFA state limit")
+    }
+    let idx: u32 = rb.insts.len().to_u32()
+    rb.insts.push(NfaInst { op, a, b })
+    idx
+}
+
+priv fn rb_add_class(mut rb: RegexBuilder, cc: CharClass) -> u32 {
+    let idx: u32 = rb.classes.len().to_u32()
+    rb.classes.push(cc)
+    idx
+}
+
+priv fn rb_emit_literal(mut rb: RegexBuilder, s: str, ignore_case: bool) fails { Error } {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if ignore_case && ((b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)) {
+            let _ = rb_emit(mut rb, OP_BYTE_CI, ascii_lower(b).to_u32(), 0u32)?
+        } else {
+            let _ = rb_emit(mut rb, OP_BYTE, b.to_u32(), 0u32)?
+        }
+        i += 1u64
+    }
+}
+
+priv fn rb_emit_segment_wildcard(mut rb: RegexBuilder, delim: u8) fails { Error } {
+    // ([^delim])+?  =>  body; loop: Split(after, body)
+    let body: u32 = if delim == 0u8 {
+        rb_emit(mut rb, OP_ANY, 0u32, 0u32)?
+    } else {
+        rb_emit(mut rb, OP_NOT_DELIM, delim.to_u32(), 0u32)?
+    }
+    let split_pc: u32 = rb_emit(mut rb, OP_SPLIT, 0u32, body)?
+    let after: u32 = rb.insts.len().to_u32()
+    rb.insts[split_pc.to_u64()] = NfaInst { op: OP_SPLIT, a: after, b: body }
+}
+
+priv fn rb_emit_full_wildcard(mut rb: RegexBuilder) fails { Error } {
+    // .* (greedy)  =>  split: Split(body, after); body: Any; Jump(split)
+    let split_pc: u32 = rb_emit(mut rb, OP_SPLIT, 0u32, 0u32)?
+    let body: u32 = rb_emit(mut rb, OP_ANY, 0u32, 0u32)?
+    let _ = rb_emit(mut rb, OP_JUMP, split_pc, 0u32)?
+    let after: u32 = rb.insts.len().to_u32()
+    rb.insts[split_pc.to_u64()] = NfaInst { op: OP_SPLIT, a: body, b: after }
+}
+
+/// Clones a sub-range `[start..end)` of NFA instructions (relocating internal jump/split targets).
+priv fn rb_clone_range(mut rb: RegexBuilder, start: u64, end: u64) fails { Error } {
+    let count: u64 = end - start
+    if rb.insts.len() + count >= MAX_NFA_STATES {
+        fail Error.RegexCompileError("pattern exceeds NFA state limit")
+    }
+    let base_new: u64 = rb.insts.len()
+    let i: u64 = 0u64
+    while i < count {
+        let inst: NfaInst = rb.insts[start + i]
+        let new_inst: NfaInst = match inst.op {
+            5u8 => {
+                // OP_SPLIT
+                let na: u32 = if inst.a.to_u64() >= start && inst.a.to_u64() <= end {
+                    (base_new + (inst.a.to_u64() - start)).to_u32()
+                } else {
+                    inst.a
+                }
+                let nb: u32 = if inst.b.to_u64() >= start && inst.b.to_u64() <= end {
+                    (base_new + (inst.b.to_u64() - start)).to_u32()
+                } else {
+                    inst.b
+                }
+                NfaInst { op: OP_SPLIT, a: na, b: nb }
+            }
+            6u8 => {
+                // OP_JUMP
+                let na: u32 = if inst.a.to_u64() >= start && inst.a.to_u64() <= end {
+                    (base_new + (inst.a.to_u64() - start)).to_u32()
+                } else {
+                    inst.a
+                }
+                NfaInst { op: OP_JUMP, a: na, b: 0u32 }
+            }
+            _ => inst
+        }
+        rb.insts.push(new_inst)
+        i += 1u64
+    }
+}
+
+/// Inserts one instruction at `pos`, shifting all internal jump/split targets >= `pos` by +1.
+priv fn rb_insert_at(mut rb: RegexBuilder, pos: u64, inst: NfaInst) fails { Error } {
+    if rb.insts.len() >= MAX_NFA_STATES {
+        fail Error.RegexCompileError("pattern exceeds NFA state limit")
+    }
+    let old_len: u64 = rb.insts.len()
+    rb.insts.push(inst)
+    let k: u64 = old_len
+    while k > pos {
+        rb.insts[k] = rb.insts[k - 1u64]
+        k -= 1u64
+    }
+    rb.insts[pos] = inst
+    let i: u64 = 0u64
+    while i < rb.insts.len() {
+        if i == pos {
+            i += 1u64
+            continue
+        }
+        let cur: NfaInst = rb.insts[i]
+        let inside_shifted: bool = i > pos
+        if cur.op == OP_SPLIT {
+            let na: u32 = if (inside_shifted && cur.a.to_u64() >= pos) || (!inside_shifted && cur.a.to_u64() > pos) {
+                cur.a + 1u32
+            } else {
+                cur.a
+            }
+            let nb: u32 = if (inside_shifted && cur.b.to_u64() >= pos) || (!inside_shifted && cur.b.to_u64() > pos) {
+                cur.b + 1u32
+            } else {
+                cur.b
+            }
+            rb.insts[i] = NfaInst { op: OP_SPLIT, a: na, b: nb }
+        } else if cur.op == OP_JUMP {
+            let na: u32 = if (inside_shifted && cur.a.to_u64() >= pos) || (!inside_shifted && cur.a.to_u64() > pos) {
+                cur.a + 1u32
+            } else {
+                cur.a
+            }
+            rb.insts[i] = NfaInst { op: OP_JUMP, a: na, b: 0u32 }
+        }
+        i += 1u64
+    }
+}
+
+// Recursive-descent ASCII regex compiler (operates on `src: [u8]`)
+priv struct ReParser {
+    pub src: Vec<u8>
+    pub pos: u64
+    pub ignore_case: bool
+    pub dot_all: bool
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 0x21u8 && b <= 0x2Fu8)
+        || (b >= 0x3Au8 && b <= 0x40u8)
+        || (b >= 0x5Bu8 && b <= 0x60u8)
+        || (b >= 0x7Bu8 && b <= 0x7Eu8)
+}
+
+priv fn rp_parse_hex_fixed(mut p: ReParser, count: u64) -> u32 fails { Error } {
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        if p.pos >= p.src.len() {
+            fail Error.RegexCompileError("incomplete hex escape")
+        }
+        let hv: u8 = hex_val(p.src[p.pos])
+        if hv == 0xFFu8 {
+            fail Error.RegexCompileError("invalid hex escape")
+        }
+        val = (val << 4u32) | hv.to_u32()
+        p.pos += 1u64
+        i += 1u64
+    }
+    val
+}
+
+priv fn rp_parse_class_escape(mut p: ReParser) -> CharClass fails { Error } {
+    if p.pos >= p.src.len() {
+        fail Error.RegexCompileError("incomplete escape in character class")
+    }
+    let b: u8 = p.src[p.pos]
+    p.pos += 1u64
+    if b == 0x64u8 { return cc_digits() }       // \d
+    if b == 0x44u8 { return cc_digits().negate() } // \D
+    if b == 0x77u8 { return cc_word() }         // \w
+    if b == 0x57u8 { return cc_word().negate() }   // \W
+    if b == 0x73u8 { return cc_space() }        // \s
+    if b == 0x53u8 { return cc_space().negate() }  // \S
+    if b == 0x74u8 { return CharClass.empty().add_ascii(0x09u8) } // \t
+    if b == 0x6Eu8 { return CharClass.empty().add_ascii(0x0Au8) } // \n
+    if b == 0x72u8 { return CharClass.empty().add_ascii(0x0Du8) } // \r
+    if b == 0x66u8 { return CharClass.empty().add_ascii(0x0Cu8) } // \f
+    if b == 0x76u8 { return CharClass.empty().add_ascii(0x0Bu8) } // \v
+    if b == 0x61u8 { return CharClass.empty().add_ascii(0x07u8) } // \a
+    if b == 0x30u8 { return CharClass.empty().add_ascii(0x00u8) } // \0
+    if b == 0x78u8 {
+        let cp: u32 = rp_parse_hex_fixed(mut p, 2u64)?
+        if cp < 128u32 {
+            return CharClass.empty().add_ascii(cp.to_u8())
+        }
+        return CharClass { lo: 0u64, hi: 0u64, non_ascii: CC_NON_ASCII_ALL }
+    }
+    if b == 0x75u8 {
+        let cp: u32 = if p.pos < p.src.len() && p.src[p.pos] == 0x7Bu8 {
+            p.pos += 1u64
+            let v: u32 = 0u32
+            let cnt: u64 = 0u64
+            while p.pos < p.src.len() && p.src[p.pos] != 0x7Du8 {
+                let hv: u8 = hex_val(p.src[p.pos])
+                if hv == 0xFFu8 || cnt >= 6u64 {
+                    fail Error.RegexCompileError("invalid \\u{...} escape")
+                }
+                v = (v << 4u32) | hv.to_u32()
+                p.pos += 1u64
+                cnt += 1u64
+            }
+            if cnt == 0u64 || p.pos >= p.src.len() || p.src[p.pos] != 0x7Du8 || v > 0x10_FFFFu32 {
+                fail Error.RegexCompileError("invalid \\u{...} escape")
+            }
+            p.pos += 1u64
+            v
+        } else {
+            rp_parse_hex_fixed(mut p, 4u64)?
+        }
+        if cp < 128u32 {
+            return CharClass.empty().add_ascii(cp.to_u8())
+        }
+        return CharClass { lo: 0u64, hi: 0u64, non_ascii: CC_NON_ASCII_ALL }
+    }
+    if is_ascii_punct(b) {
+        return CharClass.empty().add_ascii(b)
+    }
+    fail Error.RegexCompileError("invalid escape sequence in character class")
+}
+
+priv fn rp_parse_class_atom_byte(mut p: ReParser) -> Option<u8> fails { Error } {
+    if p.pos >= p.src.len() {
+        fail Error.RegexCompileError("unclosed character class")
+    }
+    let b: u8 = p.src[p.pos]
+    if b == 0x5Cu8 {
+        if p.pos + 1u64 >= p.src.len() {
+            fail Error.RegexCompileError("incomplete escape")
+        }
+        let nb: u8 = p.src[p.pos + 1u64]
+        if nb == 0x64u8 || nb == 0x44u8 || nb == 0x77u8 || nb == 0x57u8 || nb == 0x73u8 || nb == 0x53u8 {
+            return .None
+        }
+        p.pos += 2u64
+        if nb == 0x74u8 { return .Some(0x09u8) }
+        if nb == 0x6Eu8 { return .Some(0x0Au8) }
+        if nb == 0x72u8 { return .Some(0x0Du8) }
+        if nb == 0x66u8 { return .Some(0x0Cu8) }
+        if nb == 0x76u8 { return .Some(0x0Bu8) }
+        if nb == 0x61u8 { return .Some(0x07u8) }
+        if nb == 0x30u8 { return .Some(0x00u8) }
+        if nb == 0x78u8 {
+            let cp: u32 = rp_parse_hex_fixed(mut p, 2u64)?
+            if cp < 128u32 { return .Some(cp.to_u8()) }
+            return .None
+        }
+        if is_ascii_punct(nb) {
+            return .Some(nb)
+        }
+        fail Error.RegexCompileError("invalid escape sequence")
+    }
+    p.pos += 1u64
+    .Some(b)
+}
+
+/// Parses a `[...]` character class (including nested `[...]` and `--`, `&&`, `~~` set ops).
+priv fn rp_parse_char_class(mut p: ReParser, depth: u64) -> CharClass fails { Error } {
+    if depth > 16u64 {
+        fail Error.RegexCompileError("character class nesting too deep")
+    }
+    // Consume '['
+    p.pos += 1u64
+    let negated: bool = false
+    if p.pos < p.src.len() && p.src[p.pos] == 0x5Eu8 {
+        negated = true
+        p.pos += 1u64
+    }
+
+    let acc: CharClass = CharClass.empty()
+    let has_item: bool = false
+    let pending_op: u8 = 0u8 // 0=union, 1=diff(--), 2=inter(&&), 3=symdiff(~~)
+
+    while p.pos < p.src.len() {
+        let b: u8 = p.src[p.pos]
+        if b == 0x5Du8 && has_item {
+            p.pos += 1u64
+            let res: CharClass = if negated { acc.negate() } else { acc }
+            if p.ignore_case {
+                return res.fold_ascii_case()
+            }
+            return res
+        }
+
+        // Check set operators `--`, `&&`, `~~` when not at start and followed by another item
+        if has_item && p.pos + 2u64 < p.src.len() {
+            if b == 0x2Du8 && p.src[p.pos + 1u64] == 0x2Du8 && p.src[p.pos + 2u64] != 0x5Du8 {
+                pending_op = 1u8
+                p.pos += 2u64
+                continue
+            }
+            if b == 0x26u8 && p.src[p.pos + 1u64] == 0x26u8 {
+                pending_op = 2u8
+                p.pos += 2u64
+                continue
+            }
+            if b == 0x7Eu8 && p.src[p.pos + 1u64] == 0x7Eu8 {
+                pending_op = 3u8
+                p.pos += 2u64
+                continue
+            }
+        }
+
+        let item: CharClass = if b == 0x5Bu8 {
+            // Nested character class `[...]`
+            rp_parse_char_class(mut p, depth + 1u64)?
+        } else {
+            let saved_pos: u64 = p.pos
+            let single_opt: Option<u8> = rp_parse_class_atom_byte(mut p)?
+            match single_opt {
+                .None => {
+                    p.pos = saved_pos + 1u64
+                    rp_parse_class_escape(mut p)?
+                }
+                .Some(start_b) => {
+                    // Check for range `start_b-end_b` (not `--` and not trailing `-]`)
+                    if p.pos + 1u64 < p.src.len()
+                        && p.src[p.pos] == 0x2Du8
+                        && p.src[p.pos + 1u64] != 0x5Du8
+                        && p.src[p.pos + 1u64] != 0x2Du8
+                    {
+                        p.pos += 1u64
+                        let end_opt: Option<u8> = rp_parse_class_atom_byte(mut p)?
+                        let .Some(end_b) = end_opt else {
+                            fail Error.RegexCompileError("invalid character class range")
+                        }
+                        if end_b < start_b {
+                            fail Error.RegexCompileError("reversed character class range")
+                        }
+                        CharClass.empty().add_ascii_range(start_b, end_b)
+                    } else {
+                        CharClass.empty().add_ascii(start_b)
+                    }
+                }
+            }
+        }
+
+        acc = match pending_op {
+            1u8 => acc.difference(item)
+            2u8 => acc.intersect(item)
+            3u8 => acc.sym_diff(item)
+            _ => acc.union(item)
+        }
+        pending_op = 0u8
+        has_item = true
+    }
+
+    fail Error.RegexCompileError("unclosed character class")
+}
+
+priv fn rp_parse_uint(mut p: ReParser) -> Option<u64> {
+    let start: u64 = p.pos
+    let val: u64 = 0u64
+    while p.pos < p.src.len() && is_ascii_digit(p.src[p.pos]) {
+        if val < 100000u64 {
+            val = val * 10u64 + (p.src[p.pos] - 0x30u8).to_u64()
+        }
+        p.pos += 1u64
+    }
+    if p.pos == start { .None } else { .Some(val) }
+}
+
+/// Compiles alternation `branch1|branch2|...` until EOF or `)`.
+priv fn rp_compile_alt(mut p: ReParser, mut rb: RegexBuilder, depth: u64) fails { Error } {
+    if depth > 32u64 {
+        fail Error.RegexCompileError("group nesting too deep")
+    }
+    let branch_starts: Vec<u64> = Vec.new()
+    let branch_jumps: Vec<u64> = Vec.new()
+
+    while true {
+        let b_start: u64 = rb.insts.len()
+        branch_starts.push(b_start)
+        rp_compile_concat(mut p, mut rb, depth)?
+        if p.pos < p.src.len() && p.src[p.pos] == 0x7Cu8 {
+            p.pos += 1u64
+            let j_pc: u32 = rb_emit(mut rb, OP_JUMP, 0u32, 0u32)?
+            branch_jumps.push(j_pc.to_u64())
+        } else {
+            break
+        }
+    }
+
+    let num_b: u64 = branch_starts.len()
+    if num_b == 1u64 {
+        return
+    }
+
+    let first_pos: u64 = branch_starts[0u64]
+    let shift: u64 = num_b - 1u64
+    let ji: u64 = 0u64
+    while ji < branch_jumps.len() {
+        let jp: u64 = branch_jumps[ji]
+        rb.insts[jp] = NfaInst { op: OP_JUMP, a: rb.insts.len().to_u32(), b: 0u32 }
+        ji += 1u64
+    }
+
+    // Single bulk shift by `shift` at `first_pos` (clean, O(N), zero double-shifting!)
+    let old_len: u64 = rb.insts.len()
+    if old_len + shift >= MAX_NFA_STATES {
+        fail Error.RegexCompileError("pattern exceeds NFA state limit")
+    }
+    let pad: u64 = 0u64
+    while pad < shift {
+        rb.insts.push(NfaInst { op: OP_JUMP, a: 0u32, b: 0u32 })
+        pad += 1u64
+    }
+    let m: u64 = old_len
+    while m > first_pos {
+        m -= 1u64
+        let cur: NfaInst = rb.insts[m]
+        let shifted: NfaInst = if cur.op == OP_SPLIT {
+            let na: u32 = if cur.a.to_u64() >= first_pos { (cur.a.to_u64() + shift).to_u32() } else { cur.a }
+            let nb: u32 = if cur.b.to_u64() >= first_pos { (cur.b.to_u64() + shift).to_u32() } else { cur.b }
+            NfaInst { op: OP_SPLIT, a: na, b: nb }
+        } else if cur.op == OP_JUMP {
+            let na: u32 = if cur.a.to_u64() >= first_pos { (cur.a.to_u64() + shift).to_u32() } else { cur.a }
+            NfaInst { op: OP_JUMP, a: na, b: 0u32 }
+        } else {
+            cur
+        }
+        rb.insts[m + shift] = shifted
+    }
+    let s_idx: u64 = 0u64
+    while s_idx < shift {
+        let ta: u32 = (branch_starts[s_idx] + shift).to_u32()
+        let tb: u32 = if s_idx + 1u64 == shift {
+            (branch_starts[s_idx + 1u64] + shift).to_u32()
+        } else {
+            (first_pos + s_idx + 1u64).to_u32()
+        }
+        rb.insts[first_pos + s_idx] = NfaInst { op: OP_SPLIT, a: ta, b: tb }
+        s_idx += 1u64
+    }
+}
+
+priv fn rp_compile_concat(mut p: ReParser, mut rb: RegexBuilder, depth: u64) fails { Error } {
+    let saved_ic: bool = p.ignore_case
+    let saved_da: bool = p.dot_all
+
+    while p.pos < p.src.len() {
+        let b: u8 = p.src[p.pos]
+        if b == 0x29u8 || b == 0x7Cu8 {
+            break
+        }
+        if b == 0x2Au8 || b == 0x2Bu8 || b == 0x3Fu8 {
+            fail Error.RegexCompileError("nothing to repeat")
+        }
+
+        let atom_start: u64 = rb.insts.len()
+        let quantifiable: bool = true
+
+        if b == 0x28u8 {
+            // Group: must start with `(?`
+            if p.pos + 1u64 >= p.src.len() || p.src[p.pos + 1u64] != 0x3Fu8 {
+                fail Error.RegexCompileError("nested capturing groups are not allowed")
+            }
+            p.pos += 2u64
+            let grp_ic: bool = p.ignore_case
+            let grp_da: bool = p.dot_all
+            let turning_off: bool = false
+            let saw_colon: bool = false
+            let saw_close: bool = false
+            while p.pos < p.src.len() {
+                let fb: u8 = p.src[p.pos]
+                if fb == 0x3Au8 {
+                    p.pos += 1u64
+                    saw_colon = true
+                    break
+                }
+                if fb == 0x29u8 {
+                    p.pos += 1u64
+                    saw_close = true
+                    break
+                }
+                if fb == 0x2Du8 {
+                    turning_off = true
+                    p.pos += 1u64
+                } else if fb == 0x69u8 {
+                    grp_ic = !turning_off
+                    p.pos += 1u64
+                } else if fb == 0x73u8 {
+                    grp_da = !turning_off
+                    p.pos += 1u64
+                } else if fb == 0x6Du8 || fb == 0x75u8 {
+                    p.pos += 1u64
+                } else {
+                    fail Error.RegexCompileError("unsupported group construct")
+                }
+            }
+            if saw_close {
+                // Inline flag toggle like (?i) or (?-i)
+                p.ignore_case = grp_ic
+                p.dot_all = grp_da
+                quantifiable = false
+            } else if saw_colon {
+                let prev_ic: bool = p.ignore_case
+                let prev_da: bool = p.dot_all
+                p.ignore_case = grp_ic
+                p.dot_all = grp_da
+                rp_compile_alt(mut p, mut rb, depth + 1u64)?
+                p.ignore_case = prev_ic
+                p.dot_all = prev_da
+                if p.pos >= p.src.len() || p.src[p.pos] != 0x29u8 {
+                    fail Error.RegexCompileError("unclosed group")
+                }
+                p.pos += 1u64
+            } else {
+                fail Error.RegexCompileError("unclosed group header")
+            }
+        } else if b == 0x5Bu8 {
+            let cc: CharClass = rp_parse_char_class(mut p, 0u64)?
+            let cidx: u32 = rb_add_class(mut rb, cc)
+            let _ = rb_emit(mut rb, OP_CLASS, cidx, 0u32)?
+        } else if b == 0x2Eu8 {
+            p.pos += 1u64
+            let _ = rb_emit(mut rb, OP_ANY, if p.dot_all { 1u32 } else { 0u32 }, 0u32)?
+        } else if b == 0x5Eu8 {
+            p.pos += 1u64
+            let _ = rb_emit(mut rb, OP_ASSERT_START, 0u32, 0u32)?
+            quantifiable = false
+        } else if b == 0x24u8 {
+            p.pos += 1u64
+            let _ = rb_emit(mut rb, OP_ASSERT_END, 0u32, 0u32)?
+            quantifiable = false
+        } else if b == 0x5Cu8 {
+            p.pos += 1u64
+            if p.pos >= p.src.len() {
+                fail Error.RegexCompileError("trailing backslash")
+            }
+            let eb: u8 = p.src[p.pos]
+            if eb == 0x62u8 {
+                p.pos += 1u64
+                let _ = rb_emit(mut rb, OP_ASSERT_WB, 0u32, 0u32)?
+                quantifiable = false
+            } else if eb == 0x42u8 {
+                p.pos += 1u64
+                let _ = rb_emit(mut rb, OP_ASSERT_WB, 1u32, 0u32)?
+                quantifiable = false
+            } else if eb == 0x41u8 {
+                p.pos += 1u64
+                let _ = rb_emit(mut rb, OP_ASSERT_START, 0u32, 0u32)?
+                quantifiable = false
+            } else if eb == 0x7Au8 {
+                p.pos += 1u64
+                let _ = rb_emit(mut rb, OP_ASSERT_END, 0u32, 0u32)?
+                quantifiable = false
+            } else if eb == 0x64u8 || eb == 0x44u8 || eb == 0x77u8 || eb == 0x57u8
+                || eb == 0x73u8 || eb == 0x53u8
+            {
+                let cc: CharClass = rp_parse_class_escape(mut p)?
+                let cidx: u32 = rb_add_class(mut rb, cc)
+                let _ = rb_emit(mut rb, OP_CLASS, cidx, 0u32)?
+            } else {
+                let cc: CharClass = rp_parse_class_escape(mut p)?
+                let cc2: CharClass = if p.ignore_case { cc.fold_ascii_case() } else { cc }
+                let cidx: u32 = rb_add_class(mut rb, cc2)
+                let _ = rb_emit(mut rb, OP_CLASS, cidx, 0u32)?
+            }
+        } else {
+            p.pos += 1u64
+            if p.ignore_case && ((b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)) {
+                let _ = rb_emit(mut rb, OP_BYTE_CI, ascii_lower(b).to_u32(), 0u32)?
+            } else {
+                let _ = rb_emit(mut rb, OP_BYTE, b.to_u32(), 0u32)?
+            }
+        }
+
+        // Parse optional quantifier on `[atom_start..rb.insts.len())`
+        if quantifiable && p.pos < p.src.len() {
+            let qb: u8 = p.src[p.pos]
+            if qb == 0x2Au8 || qb == 0x2Bu8 || qb == 0x3Fu8 {
+                p.pos += 1u64
+                let lazy: bool = false
+                if p.pos < p.src.len() && p.src[p.pos] == 0x3Fu8 {
+                    lazy = true
+                    p.pos += 1u64
+                }
+                rb_apply_simple_quant(mut rb, atom_start, qb, lazy)?
+            } else if qb == 0x7Bu8 {
+                // Bounded quantifier `{n}`, `{n,}`, `{n,m}`
+                let q_saved: u64 = p.pos
+                p.pos += 1u64
+                if rp_parse_uint(mut p) is .Some(q_min) {
+                    let q_max: Option<u64> = .Some(q_min)
+                    let valid_q: bool = false
+                    if p.pos < p.src.len() && p.src[p.pos] == 0x7Du8 {
+                        p.pos += 1u64
+                        valid_q = true
+                    } else if p.pos < p.src.len() && p.src[p.pos] == 0x2Cu8 {
+                        p.pos += 1u64
+                        if p.pos < p.src.len() && p.src[p.pos] == 0x7Du8 {
+                            p.pos += 1u64
+                            q_max = .None
+                            valid_q = true
+                        } else if rp_parse_uint(mut p) is .Some(m_val) {
+                            if p.pos < p.src.len() && p.src[p.pos] == 0x7Du8 {
+                                p.pos += 1u64
+                                if m_val < q_min {
+                                    fail Error.RegexCompileError("quantifier min > max")
+                                }
+                                q_max = .Some(m_val)
+                                valid_q = true
+                            }
+                        }
+                    }
+                    if valid_q {
+                        let lazy: bool = false
+                        if p.pos < p.src.len() && p.src[p.pos] == 0x3Fu8 {
+                            lazy = true
+                            p.pos += 1u64
+                        }
+                        rb_apply_bounded_quant(mut rb, atom_start, q_min, q_max, lazy)?
+                    } else {
+                        p.pos = q_saved
+                    }
+                } else {
+                    p.pos = q_saved
+                }
+            }
+        }
+    }
+
+    p.ignore_case = saved_ic
+    p.dot_all = saved_da
+}
+
+priv fn rb_apply_simple_quant(mut rb: RegexBuilder, atom_start: u64, qbyte: u8, lazy: bool) fails { Error } {
+    if qbyte == 0x3Fu8 {
+        // '?' : Split(body, after) [greedy] or Split(after, body) [lazy]
+        let after: u32 = (rb.insts.len() + 1u64).to_u32()
+        let body: u32 = (atom_start + 1u64).to_u32()
+        let split_inst: NfaInst = if lazy {
+            NfaInst { op: OP_SPLIT, a: after, b: body }
+        } else {
+            NfaInst { op: OP_SPLIT, a: body, b: after }
+        }
+        rb_insert_at(mut rb, atom_start, split_inst)?
+    } else if qbyte == 0x2Au8 {
+        // '*' : Split(body, after); body; Jump(split)
+        let after: u32 = (rb.insts.len() + 2u64).to_u32()
+        let body: u32 = (atom_start + 1u64).to_u32()
+        let split_inst: NfaInst = if lazy {
+            NfaInst { op: OP_SPLIT, a: after, b: body }
+        } else {
+            NfaInst { op: OP_SPLIT, a: body, b: after }
+        }
+        rb_insert_at(mut rb, atom_start, split_inst)?
+        let _ = rb_emit(mut rb, OP_JUMP, atom_start.to_u32(), 0u32)?
+    } else if qbyte == 0x2Bu8 {
+        // '+' : body; Split(body, after)
+        let after: u32 = (rb.insts.len() + 1u64).to_u32()
+        let body: u32 = atom_start.to_u32()
+        let split_inst: NfaInst = if lazy {
+            NfaInst { op: OP_SPLIT, a: after, b: body }
+        } else {
+            NfaInst { op: OP_SPLIT, a: body, b: after }
+        }
+        let _ = rb_emit(mut rb, split_inst.op, split_inst.a, split_inst.b)?
+    }
+}
+
+priv fn rb_apply_bounded_quant(
+    mut rb: RegexBuilder,
+    atom_start: u64,
+    q_min: u64,
+    q_max: Option<u64>,
+    lazy: bool,
+) fails { Error } {
+    if q_min > MAX_REPEAT_UNROLL {
+        fail Error.RegexCompileError("quantifier bound too large")
+    }
+    if q_max is .Some(mx) {
+        if mx > MAX_REPEAT_UNROLL {
+            fail Error.RegexCompileError("quantifier bound too large")
+        }
+    }
+    let atom_end: u64 = rb.insts.len()
+    if q_min == 0u64 {
+        match q_max {
+            .None => rb_apply_simple_quant(mut rb, atom_start, 0x2Au8, lazy)?
+            .Some(0u64) => {
+                // Match 0 times: truncate atom
+                rb.insts.truncate(atom_start)
+            }
+            .Some(mx) => {
+                // `{0, mx}`: mx optional copies
+                let opt_starts: Vec<u64> = Vec.new()
+                opt_starts.push(atom_start)
+                let k: u64 = 1u64
+                while k < mx {
+                    opt_starts.push(rb.insts.len())
+                    rb_clone_range(mut rb, atom_start, atom_end)?
+                    k += 1u64
+                }
+                // Wrap each copy in `?` from right to left so indices stay valid
+                let j: u64 = opt_starts.len()
+                while j > 0u64 {
+                    j -= 1u64
+                    rb_apply_simple_quant(mut rb, opt_starts[j], 0x3Fu8, lazy)?
+                }
+            }
+        }
+        return
+    }
+
+    // Emit (q_min - 1) mandatory clones
+    let last_copy_start: u64 = atom_start
+    let r: u64 = 1u64
+    while r < q_min {
+        last_copy_start = rb.insts.len()
+        rb_clone_range(mut rb, atom_start, atom_end)?
+        r += 1u64
+    }
+
+    match q_max {
+        .None => {
+            // `{q_min,}`: add `*` loop on one more clone (or `+` on the last copy!)
+            rb_apply_simple_quant(mut rb, last_copy_start, 0x2Bu8, lazy)?
+        }
+        .Some(mx) => {
+            let extra: u64 = mx - q_min
+            if extra > 0u64 {
+                let opt_starts: Vec<u64> = Vec.new()
+                let k: u64 = 0u64
+                while k < extra {
+                    opt_starts.push(rb.insts.len())
+                    rb_clone_range(mut rb, atom_start, atom_end)?
+                    k += 1u64
+                }
+                let j: u64 = opt_starts.len()
+                while j > 0u64 {
+                    j -= 1u64
+                    rb_apply_simple_quant(mut rb, opt_starts[j], 0x3Fu8, lazy)?
+                }
+            }
+        }
+    }
+}
+
+priv fn rb_compile_raw_regex(mut rb: RegexBuilder, pattern: str, ignore_case: bool) fails { Error } {
+    let bytes: [u8] = pattern
+    let src: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        src.push(bytes[i])
+        i += 1u64
+    }
+    let parser: ReParser = ReParser {
+        src,
+        pos: 0u64,
+        ignore_case,
+        dot_all: false,
+    }
+    rp_compile_alt(mut parser, mut rb, 0u64)?
+    if parser.pos != parser.src.len() {
+        fail Error.RegexCompileError("unexpected trailing token in regex")
+    }
+}
+
+/// Validates an inline ASCII regex string without building a full component NFA.
+pub fn validate_raw_regex(pattern: str, ignore_case: bool) fails { Error } {
+    let rb: RegexBuilder = RegexBuilder {
+        insts: Vec.new(),
+        classes: Vec.new(),
+        num_groups: 0u64,
+    }
+    rb_compile_raw_regex(mut rb, pattern, ignore_case)?
+}
+
+priv fn rb_emit_part_body(mut rb: RegexBuilder, part: Part, opts: ComponentOptions) fails { Error } {
+    match part.kind {
+        .SegmentWildcard => rb_emit_segment_wildcard(mut rb, opts.delimiter)?
+        .FullWildcard => rb_emit_full_wildcard(mut rb)?
+        .Regexp => rb_compile_raw_regex(mut rb, part.value, opts.ignore_case)?
+        .FixedText => rb_emit_literal(mut rb, part.value, opts.ignore_case)?
+    }
+}
+
+/// Compiles an entire WHATWG component `parts` slice into a `CompiledNfa`,
+/// faithfully matching the exact capture group boundaries of
+/// `generate_regular_expression_and_name_list`.
+pub fn compile_parts_to_nfa(parts: [Part], opts: ComponentOptions) -> CompiledNfa fails { Error } {
+    let rb: RegexBuilder = RegexBuilder {
+        insts: Vec.with_capacity(parts.len() * 8u64 + 8u64),
+        classes: Vec.new(),
+        num_groups: 0u64,
+    }
+
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p_kind: PartKind = parts[i].kind
+        let p_mod: PartModifier = parts[i].modifier
+
+        if p_kind == .FixedText {
+            let start_pc: u64 = rb.insts.len()
+            rb_emit_literal(mut rb, parts[i].value, opts.ignore_case)?
+            match p_mod {
+                .None => ()
+                .Optional => rb_apply_simple_quant(mut rb, start_pc, 0x3Fu8, false)?
+                .ZeroOrMore => rb_apply_simple_quant(mut rb, start_pc, 0x2Au8, false)?
+                .OneOrMore => rb_apply_simple_quant(mut rb, start_pc, 0x2Bu8, false)?
+            }
+            i += 1u64
+            continue
+        }
+
+        let g_idx: u32 = rb.num_groups.to_u32()
+        rb.num_groups += 1u64
+        let save_open: u32 = g_idx * 2u32
+        let save_close: u32 = save_open + 1u32
+        let has_affix: bool = !parts[i].prefix.is_empty() || !parts[i].suffix.is_empty()
+
+        if !has_affix {
+            if p_mod == .None {
+                let _ = rb_emit(mut rb, OP_SAVE, save_open, 0u32)?
+                rb_emit_part_body(mut rb, parts[i], opts)?
+                let _ = rb_emit(mut rb, OP_SAVE, save_close, 0u32)?
+            } else if p_mod == .Optional {
+                let grp_start: u64 = rb.insts.len()
+                let _ = rb_emit(mut rb, OP_SAVE, save_open, 0u32)?
+                rb_emit_part_body(mut rb, parts[i], opts)?
+                let _ = rb_emit(mut rb, OP_SAVE, save_close, 0u32)?
+                rb_apply_simple_quant(mut rb, grp_start, 0x3Fu8, false)?
+            } else {
+                // ((?:re)*) or ((?:re)+)
+                let _ = rb_emit(mut rb, OP_SAVE, save_open, 0u32)?
+                let body_start: u64 = rb.insts.len()
+                rb_emit_part_body(mut rb, parts[i], opts)?
+                let qbyte: u8 = if p_mod == .ZeroOrMore { 0x2Au8 } else { 0x2Bu8 }
+                rb_apply_simple_quant(mut rb, body_start, qbyte, false)?
+                let _ = rb_emit(mut rb, OP_SAVE, save_close, 0u32)?
+            }
+        } else if p_mod == .None || p_mod == .Optional {
+            // (?:prefix(re)suffix)[?]
+            let grp_start: u64 = rb.insts.len()
+            rb_emit_literal(mut rb, parts[i].prefix, opts.ignore_case)?
+            let _ = rb_emit(mut rb, OP_SAVE, save_open, 0u32)?
+            rb_emit_part_body(mut rb, parts[i], opts)?
+            let _ = rb_emit(mut rb, OP_SAVE, save_close, 0u32)?
+            rb_emit_literal(mut rb, parts[i].suffix, opts.ignore_case)?
+            if p_mod == .Optional {
+                rb_apply_simple_quant(mut rb, grp_start, 0x3Fu8, false)?
+            }
+        } else {
+            // (?:prefix((?:re)(?:suffix prefix(?:re))*)suffix)[?]
+            let grp_start: u64 = rb.insts.len()
+            rb_emit_literal(mut rb, parts[i].prefix, opts.ignore_case)?
+            let _ = rb_emit(mut rb, OP_SAVE, save_open, 0u32)?
+            rb_emit_part_body(mut rb, parts[i], opts)?
+            let rep_start: u64 = rb.insts.len()
+            rb_emit_literal(mut rb, parts[i].suffix, opts.ignore_case)?
+            rb_emit_literal(mut rb, parts[i].prefix, opts.ignore_case)?
+            rb_emit_part_body(mut rb, parts[i], opts)?
+            rb_apply_simple_quant(mut rb, rep_start, 0x2Au8, false)?
+            let _ = rb_emit(mut rb, OP_SAVE, save_close, 0u32)?
+            rb_emit_literal(mut rb, parts[i].suffix, opts.ignore_case)?
+            if p_mod == .ZeroOrMore {
+                rb_apply_simple_quant(mut rb, grp_start, 0x3Fu8, false)?
+            }
+        }
+
+        i += 1u64
+    }
+
+    let _ = rb_emit(mut rb, OP_MATCH, 0u32, 0u32)?
+    CompiledNfa {
+        insts: rb.insts,
+        classes: rb.classes,
+        num_groups: rb.num_groups,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. UTF-8 Decoding & Word Boundary Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    let n: u64 = bytes.len()
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (bytes[pos + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((bytes[pos + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (bytes[pos + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((bytes[pos + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((bytes[pos + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (bytes[pos + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (b0.to_u32(), 1u64)
+}
+
+@inline
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x5Fu8
+}
+
+@inline
+priv fn at_word_boundary(bytes: [u8], pos: u64) -> bool {
+    let left_w: bool = pos > 0u64 && is_word_byte(bytes[pos - 1u64])
+    let right_w: bool = pos < bytes.len() && is_word_byte(bytes[pos])
+    left_w != right_w
+}
+
+@inline
+priv fn inst_matches_char(inst: NfaInst, classes: [CharClass], cp: u32, cp_len: u64) -> bool {
+    match inst.op {
+        0u8 => cp_len == 1u64 && cp == inst.a
+        1u8 => cp_len == 1u64 && ascii_lower(cp.to_u8()).to_u32() == inst.a
+        2u8 => inst.a == 1u32 || cp != 0x0Au32
+        3u8 => cp != inst.a
+        4u8 => classes[inst.a.to_u64()].matches_cp(cp)
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-Allocation Stack-Bitset Thompson NFA Test (`nfa_test`)
+// ---------------------------------------------------------------------------
+
+priv fn add_state_stack(
+    insts: [NfaInst],
+    input: [u8],
+    pos: u64,
+    start_pc: u64,
+    mut bits: [u64; 8],
+    mut list: [u16; 512],
+    init_count: u64,
+) -> u64 {
+    let count: u64 = init_count
+    let stack: [u16; 512] = [0u16; 512]
+    let sp: u64 = 1u64
+    stack[0u64] = start_pc.to_u16()
+    let len: u64 = input.len()
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let pc: u64 = stack[sp].to_u64()
+        let w: u64 = pc >> 6u64
+        let mask: u64 = 1u64 << (pc & 63u64)
+        if (bits[w] & mask) != 0u64 {
+            continue
+        }
+        bits[w] = bits[w] | mask
+        let inst: NfaInst = insts[pc]
+        if inst.op == OP_SPLIT {
+            stack[sp] = inst.b.to_u16()
+            sp += 1u64
+            stack[sp] = inst.a.to_u16()
+            sp += 1u64
+        } else if inst.op == OP_JUMP {
+            stack[sp] = inst.a.to_u16()
+            sp += 1u64
+        } else if inst.op == OP_SAVE {
+            stack[sp] = (pc + 1u64).to_u16()
+            sp += 1u64
+        } else if inst.op == OP_ASSERT_START {
+            if pos == 0u64 {
+                stack[sp] = (pc + 1u64).to_u16()
+                sp += 1u64
+            }
+        } else if inst.op == OP_ASSERT_END {
+            if pos == len {
+                stack[sp] = (pc + 1u64).to_u16()
+                sp += 1u64
+            }
+        } else if inst.op == OP_ASSERT_WB {
+            let is_wb: bool = at_word_boundary(input, pos)
+            if (inst.a == 0u32 && is_wb) || (inst.a == 1u32 && !is_wb) {
+                stack[sp] = (pc + 1u64).to_u16()
+                sp += 1u64
+            }
+        } else {
+            list[count] = pc.to_u16()
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Tests whether `input` matches `nfa` from start to end.
+/// Uses **0 heap allocations** for all NFAs with `<= 512` states.
+pub fn nfa_test(nfa: CompiledNfa, input: [u8]) -> bool {
+    let insts: [NfaInst] = nfa.insts.view_of()
+    let classes: [CharClass] = nfa.classes.view_of()
+    let num_states: u64 = insts.len()
+    if num_states == 0u64 {
+        return false
+    }
+    if num_states > STACK_NFA_STATES {
+        return nfa_test_heap(nfa, input)
+    }
+
+    let curr_bits: [u64; 8] = [0u64; 8]
+    let next_bits: [u64; 8] = [0u64; 8]
+    let curr_list: [u16; 512] = [0u16; 512]
+    let next_list: [u16; 512] = [0u16; 512]
+
+    let curr_cnt: u64 = add_state_stack(insts, input, 0u64, 0u64, mut curr_bits, mut curr_list, 0u64)
+    let pos: u64 = 0u64
+    let n: u64 = input.len()
+
+    while pos < n {
+        if curr_cnt == 0u64 {
+            return false
+        }
+        let (cp, cp_len) = decode_utf8_at(input, pos)
+        let next_pos: u64 = pos + cp_len
+        next_bits[0u64] = 0u64
+        next_bits[1u64] = 0u64
+        next_bits[2u64] = 0u64
+        next_bits[3u64] = 0u64
+        next_bits[4u64] = 0u64
+        next_bits[5u64] = 0u64
+        next_bits[6u64] = 0u64
+        next_bits[7u64] = 0u64
+        let next_cnt: u64 = 0u64
+
+        let i: u64 = 0u64
+        while i < curr_cnt {
+            let pc: u64 = curr_list[i].to_u64()
+            let inst: NfaInst = insts[pc]
+            if inst_matches_char(inst, classes, cp, cp_len) {
+                next_cnt = add_state_stack(insts, input, next_pos, pc + 1u64, mut next_bits, mut next_list, next_cnt)
+            }
+            i += 1u64
+        }
+
+        // Copy next -> curr
+        let k: u64 = 0u64
+        while k < next_cnt {
+            curr_list[k] = next_list[k]
+            k += 1u64
+        }
+        curr_cnt = next_cnt
+        pos = next_pos
+    }
+
+    let i: u64 = 0u64
+    while i < curr_cnt {
+        if insts[curr_list[i].to_u64()].op == OP_MATCH {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@cold
+priv fn nfa_test_heap(nfa: CompiledNfa, input: [u8]) -> bool {
+    let insts: [NfaInst] = nfa.insts.view_of()
+    let classes: [CharClass] = nfa.classes.view_of()
+    let num_states: u64 = insts.len()
+    let seen: Vec<u32> = Vec.filled(num_states, 0u32)
+    let curr: Vec<u32> = Vec.new()
+    let next: Vec<u32> = Vec.new()
+    let stack: Vec<u32> = Vec.new()
+    let gen: u32 = 1u32
+    let len: u64 = input.len()
+
+    // Epsilon closure at pos = 0
+    stack.push(0u32)
+    while !stack.is_empty() {
+        let pc: u64 = (stack.pop() catch { NotFound { .. } => 0u32 }).to_u64()
+        if seen[pc] == gen { continue }
+        seen[pc] = gen
+        let inst: NfaInst = insts[pc]
+        if inst.op == OP_SPLIT {
+            stack.push(inst.b)
+            stack.push(inst.a)
+        } else if inst.op == OP_JUMP {
+            stack.push(inst.a)
+        } else if inst.op == OP_SAVE {
+            stack.push((pc + 1u64).to_u32())
+        } else if inst.op == OP_ASSERT_START {
+            stack.push((pc + 1u64).to_u32())
+        } else if inst.op == OP_ASSERT_END {
+            if len == 0u64 { stack.push((pc + 1u64).to_u32()) }
+        } else if inst.op == OP_ASSERT_WB {
+            let wb: bool = at_word_boundary(input, 0u64)
+            if (inst.a == 0u32 && wb) || (inst.a == 1u32 && !wb) {
+                stack.push((pc + 1u64).to_u32())
+            }
+        } else {
+            curr.push(pc.to_u32())
+        }
+    }
+
+    let pos: u64 = 0u64
+    while pos < len {
+        if curr.is_empty() { return false }
+        let (cp, cp_len) = decode_utf8_at(input, pos)
+        let next_pos: u64 = pos + cp_len
+        gen += 1u32
+        next.clear()
+        let i: u64 = 0u64
+        while i < curr.len() {
+            let pc: u64 = curr[i].to_u64()
+            if inst_matches_char(insts[pc], classes, cp, cp_len) {
+                stack.push((pc + 1u64).to_u32())
+                while !stack.is_empty() {
+                    let spc: u64 = (stack.pop() catch { NotFound { .. } => 0u32 }).to_u64()
+                    if seen[spc] == gen { continue }
+                    seen[spc] = gen
+                    let si: NfaInst = insts[spc]
+                    if si.op == OP_SPLIT {
+                        stack.push(si.b)
+                        stack.push(si.a)
+                    } else if si.op == OP_JUMP {
+                        stack.push(si.a)
+                    } else if si.op == OP_SAVE {
+                        stack.push((spc + 1u64).to_u32())
+                    } else if si.op == OP_ASSERT_START {
+                        if next_pos == 0u64 { stack.push((spc + 1u64).to_u32()) }
+                    } else if si.op == OP_ASSERT_END {
+                        if next_pos == len { stack.push((spc + 1u64).to_u32()) }
+                    } else if si.op == OP_ASSERT_WB {
+                        let wb: bool = at_word_boundary(input, next_pos)
+                        if (si.a == 0u32 && wb) || (si.a == 1u32 && !wb) {
+                            stack.push((spc + 1u64).to_u32())
+                        }
+                    } else {
+                        next.push(spc.to_u32())
+                    }
+                }
+            }
+            i += 1u64
+        }
+        curr.clear()
+        let k: u64 = 0u64
+        while k < next.len() {
+            curr.push(next[k])
+            k += 1u64
+        }
+        pos = next_pos
+    }
+
+    let i: u64 = 0u64
+    while i < curr.len() {
+        if insts[curr[i].to_u64()].op == OP_MATCH {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 6. PikeVM Anchored Capture Matcher (`nfa_exec_into`)
+// ---------------------------------------------------------------------------
+
+priv const UNSET_SLOT: u32 = 0xFFFF_FFFFu32
+
+priv struct PikeThread {
+    pub pc: u32
+    pub slots: Vec<u32>
+}
+
+priv fn pike_add_thread(
+    insts: [NfaInst],
+    input: [u8],
+    pos: u64,
+    start_pc: u32,
+    init_slots: [u32],
+    num_slots: u64,
+    gen: u32,
+    mut seen: Vec<u32>,
+    mut out_threads: Vec<PikeThread>,
+) {
+    // Explicit DFS stack preserving exact leftmost-first priority (push right before left)
+    let stk_pc: Vec<u32> = Vec.new()
+    let stk_slots: Vec<Vec<u32>> = Vec.new()
+
+    let s0: Vec<u32> = Vec.with_capacity(num_slots)
+    let k: u64 = 0u64
+    while k < num_slots {
+        s0.push(init_slots[k])
+        k += 1u64
+    }
+    stk_pc.push(start_pc)
+    stk_slots.push(move s0)
+    let len: u64 = input.len()
+
+    while !stk_pc.is_empty() {
+        let pc: u64 = (stk_pc.pop() catch { NotFound { .. } => 0u32 }).to_u64()
+        let slots: Vec<u32> = stk_slots.pop() catch { NotFound { .. } => Vec.new() }
+        if seen[pc] == gen {
+            continue
+        }
+        seen[pc] = gen
+        let inst: NfaInst = insts[pc]
+        if inst.op == OP_SPLIT {
+            let slots_b: Vec<u32> = Vec.with_capacity(num_slots)
+            let j: u64 = 0u64
+            while j < num_slots {
+                slots_b.push(slots[j])
+                j += 1u64
+            }
+            stk_pc.push(inst.b)
+            stk_slots.push(move slots_b)
+            stk_pc.push(inst.a)
+            stk_slots.push(move slots)
+        } else if inst.op == OP_JUMP {
+            stk_pc.push(inst.a)
+            stk_slots.push(move slots)
+        } else if inst.op == OP_SAVE {
+            let sl: u64 = inst.a.to_u64()
+            if sl < num_slots {
+                slots[sl] = pos.to_u32()
+            }
+            stk_pc.push((pc + 1u64).to_u32())
+            stk_slots.push(move slots)
+        } else if inst.op == OP_ASSERT_START {
+            if pos == 0u64 {
+                stk_pc.push((pc + 1u64).to_u32())
+                stk_slots.push(move slots)
+            }
+        } else if inst.op == OP_ASSERT_END {
+            if pos == len {
+                stk_pc.push((pc + 1u64).to_u32())
+                stk_slots.push(move slots)
+            }
+        } else if inst.op == OP_ASSERT_WB {
+            let wb: bool = at_word_boundary(input, pos)
+            if (inst.a == 0u32 && wb) || (inst.a == 1u32 && !wb) {
+                stk_pc.push((pc + 1u64).to_u32())
+                stk_slots.push(move slots)
+            }
+        } else {
+            out_threads.push(PikeThread { pc: pc.to_u32(), slots: move slots })
+        }
+    }
+}
+
+/// Runs the anchored PikeVM over `input` and writes `nfa.num_groups` capture
+/// spans into `out[out_off..]` on match. Returns `true` iff matched.
+pub fn nfa_exec_into(
+    nfa: CompiledNfa,
+    input: [u8],
+    mut out: [CaptureSpan],
+    out_off: u64,
+) -> bool {
+    let insts: [NfaInst] = nfa.insts.view_of()
+    let classes: [CharClass] = nfa.classes.view_of()
+    let num_states: u64 = insts.len()
+    if num_states == 0u64 {
+        return false
+    }
+    let num_groups: u64 = nfa.num_groups
+    let num_slots: u64 = num_groups * 2u64
+
+    let seen: Vec<u32> = Vec.filled(num_states, 0u32)
+    let gen: u32 = 1u32
+    let curr: Vec<PikeThread> = Vec.new()
+    let next: Vec<PikeThread> = Vec.new()
+
+    let init_slots: Vec<u32> = Vec.filled(num_slots, UNSET_SLOT)
+    pike_add_thread(insts, input, 0u64, 0u32, init_slots.view_of(), num_slots, gen, mut seen, mut curr)
+
+    let pos: u64 = 0u64
+    let n: u64 = input.len()
+
+    while pos < n {
+        if curr.is_empty() {
+            return false
+        }
+        let (cp, cp_len) = decode_utf8_at(input, pos)
+        let next_pos: u64 = pos + cp_len
+        gen += 1u32
+        next.clear()
+
+        let i: u64 = 0u64
+        while i < curr.len() {
+            let pc: u64 = curr[i].pc.to_u64()
+            if inst_matches_char(insts[pc], classes, cp, cp_len) {
+                pike_add_thread(
+                    insts,
+                    input,
+                    next_pos,
+                    (pc + 1u64).to_u32(),
+                    curr[i].slots.view_of(),
+                    num_slots,
+                    gen,
+                    mut seen,
+                    mut next,
+                )
+            }
+            i += 1u64
+        }
+
+        curr.clear()
+        for t in move next {
+            curr.push(move t)
+        }
+        next = Vec.new()
+        pos = next_pos
+    }
+
+    // First OP_MATCH thread in `curr` has highest leftmost-first priority!
+    let i: u64 = 0u64
+    while i < curr.len() {
+        if insts[curr[i].pc.to_u64()].op == OP_MATCH {
+            let g: u64 = 0u64
+            while g < num_groups && out_off + g < out.len() {
+                let s: u32 = curr[i].slots[g * 2u64]
+                let e: u32 = curr[i].slots[g * 2u64 + 1u64]
+                if s != UNSET_SLOT && e != UNSET_SLOT && s <= e {
+                    out[out_off + g] = CaptureSpan { start: s, end: e, matched: true }
+                } else {
+                    out[out_off + g] = CaptureSpan.unmatched()
+                }
+                g += 1u64
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

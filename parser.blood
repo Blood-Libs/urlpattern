@@ -1,0 +1,512 @@
+/// WHATWG URLPattern component pattern parser, canonical pattern string
+/// serializer, and regular expression string generator.
+///
+/// Mirrors `urlpattern-0.6.0/src/parser.rs` and `src/component.rs`.
+namespace urlpattern
+
+pub const FULL_WILDCARD_REGEXP_VALUE: str = ".*"
+
+/// Escapes regex metacharacters for Rust-regex syntax (matching
+/// `parser.rs::Options::escape_regexp_string`).
+pub fn escape_regexp_string(input: str) -> str {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x2Eu8 || b == 0x2Bu8 || b == 0x2Au8 || b == 0x3Fu8
+            || b == 0x5Eu8 || b == 0x24u8 || b == 0x7Bu8 || b == 0x7Du8
+            || b == 0x28u8 || b == 0x29u8 || b == 0x5Bu8 || b == 0x5Du8
+            || b == 0x7Cu8 || b == 0x5Cu8
+        {
+            out.push_byte(0x5Cu8)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Generates the segment wildcard regexp string for `opts`
+/// (`"[^/]+?"`, `"[^\\.]+?"`, or `".+?"`).
+pub fn generate_segment_wildcard_regexp(opts: ComponentOptions) -> str {
+    if opts.delimiter == 0u8 {
+        return ".+?"
+    }
+    if opts.delimiter == 0x2Fu8 {
+        return "[^/]+?"
+    }
+    if opts.delimiter == 0x2Eu8 {
+        return "[^\\.]+?"
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_str("[^")
+    let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(opts.delimiter)
+    b.push_str(escape_regexp_string(one.to_str() ?? ""))
+    b.push_str("]+?")
+    b.to_str() ?? ".+?"
+}
+
+priv struct PatternParserState {
+    pub input: str
+    pub tokens: Vec<Token>
+    pub canon_kind: CanonKind
+    pub segment_wildcard_regexp: str
+    pub parts: Vec<Part>
+    pub pending_fixed: std.bytes.Bytes
+    pub index: u64
+    pub next_numeric_name: u64
+}
+
+priv fn pp_try_consume(mut st: PatternParserState, kind: TokenKind) -> Option<Token> {
+    if st.index >= st.tokens.len() {
+        return .None
+    }
+    let tok: Token = st.tokens[st.index]
+    if tok.kind != kind {
+        return .None
+    }
+    st.index += 1u64
+    .Some(tok)
+}
+
+priv fn pp_try_consume_regexp_or_wildcard(mut st: PatternParserState, name_is_none: bool) -> Option<Token> {
+    let tok: Option<Token> = pp_try_consume(mut st, .Regexp)
+    if name_is_none && tok.is_none() {
+        pp_try_consume(mut st, .Asterisk)
+    } else {
+        tok
+    }
+}
+
+priv fn pp_try_consume_modifier(mut st: PatternParserState) -> Option<Token> {
+    let tok: Option<Token> = pp_try_consume(mut st, .OtherModifier)
+    if tok.is_some() {
+        tok
+    } else {
+        pp_try_consume(mut st, .Asterisk)
+    }
+}
+
+priv fn pp_maybe_flush_pending(mut st: PatternParserState) fails { Error } {
+    if st.pending_fixed.is_empty() {
+        return
+    }
+    let raw: str = st.pending_fixed.to_str() catch {
+        std.Malformed { .. } => fail Error.InvalidUrl("invalid utf8 in fixed text")
+    }
+    st.pending_fixed.clear()
+    let encoded: str = canonicalize_component_value(st.canon_kind, raw)?
+    st.parts.push(Part {
+        kind: .FixedText,
+        value: encoded,
+        modifier: .None,
+        name: "",
+        prefix: "",
+        suffix: "",
+    })
+}
+
+priv fn pp_is_duplicate_name(parts: [Part], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn u64_to_str(v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    b.push_u64(v)
+    b.to_str() ?? "0"
+}
+
+priv fn pp_add_part(
+    mut st: PatternParserState,
+    prefix: str,
+    name_tok: Option<Token>,
+    re_or_wild_tok: Option<Token>,
+    suffix: str,
+    mod_tok: Option<Token>,
+) fails { Error } {
+    let modifier: PartModifier = match mod_tok {
+        .None => .None
+        .Some(mt) => {
+            let mv: view str = mt.value(st.input)
+            if mv == "?" {
+                .Optional
+            } else if mv == "*" {
+                .ZeroOrMore
+            } else {
+                .OneOrMore
+            }
+        }
+    }
+
+    if name_tok.is_none() && re_or_wild_tok.is_none() && modifier == .None {
+        st.pending_fixed.push_str(prefix)
+        return
+    }
+
+    pp_maybe_flush_pending(mut st)?
+
+    if name_tok.is_none() && re_or_wild_tok.is_none() {
+        if prefix.is_empty() {
+            return
+        }
+        let encoded: str = canonicalize_component_value(st.canon_kind, prefix)?
+        st.parts.push(Part {
+            kind: .FixedText,
+            value: encoded,
+            modifier,
+            name: "",
+            prefix: "",
+            suffix: "",
+        })
+        return
+    }
+
+    let regexp_value: str = match re_or_wild_tok {
+        .None => st.segment_wildcard_regexp.clone()
+        .Some(rt) => {
+            if rt.kind == .Asterisk {
+                FULL_WILDCARD_REGEXP_VALUE.clone()
+            } else {
+                let rv: view str = rt.value(st.input)
+                rv.to_owned()
+            }
+        }
+    }
+
+    let kind: PartKind = .Regexp
+    if regexp_value == st.segment_wildcard_regexp {
+        kind = .SegmentWildcard
+        regexp_value = ""
+    } else if regexp_value == FULL_WILDCARD_REGEXP_VALUE {
+        kind = .FullWildcard
+        regexp_value = ""
+    }
+
+    let name: str = match name_tok {
+        .Some(nt) => {
+            let nv: view str = nt.value(st.input)
+            nv.to_owned()
+        }
+        .None => {
+            let s: str = u64_to_str(st.next_numeric_name)
+            st.next_numeric_name += 1u64
+            s
+        }
+    }
+
+    if pp_is_duplicate_name(st.parts.view_of(), name) {
+        fail Error.DuplicateName(name)
+    }
+
+    let encoded_prefix: str = canonicalize_component_value(st.canon_kind, prefix)?
+    let encoded_suffix: str = canonicalize_component_value(st.canon_kind, suffix)?
+    st.parts.push(Part {
+        kind,
+        value: regexp_value,
+        modifier,
+        name,
+        prefix: encoded_prefix,
+        suffix: encoded_suffix,
+    })
+}
+
+priv fn pp_consume_text(mut st: PatternParserState) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let tok: Option<Token> = pp_try_consume(mut st, .Char)
+        if tok.is_none() {
+            tok = pp_try_consume(mut st, .EscapedChar)
+        }
+        if tok is .Some(t) {
+            out.push_str(t.value(st.input))
+        } else {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pp_consume_required(mut st: PatternParserState, expected: TokenKind) -> Token fails { Error } {
+    if pp_try_consume(mut st, expected) is .Some(t) {
+        return t
+    }
+    let found: Token = st.tokens[st.index]
+    let fval: view str = found.value(st.input)
+    fail Error.ExpectedToken(expected, found.kind, fval.to_owned())
+}
+
+/// WHATWG `#parse-a-pattern-string`.
+pub fn parse_pattern_string(
+    input: str,
+    opts: ComponentOptions,
+    canon_kind: CanonKind,
+) -> Vec<Part> fails { Error } {
+    let tokens: Vec<Token> = tokenize(input, true)?
+    let st: PatternParserState = PatternParserState {
+        input: input.clone(),
+        tokens,
+        canon_kind,
+        segment_wildcard_regexp: generate_segment_wildcard_regexp(opts),
+        parts: Vec.new(),
+        pending_fixed: std.bytes.Bytes.new(),
+        index: 0u64,
+        next_numeric_name: 0u64,
+    }
+
+    while st.index < st.tokens.len() {
+        let char_tok: Option<Token> = pp_try_consume(mut st, .Char)
+        let name_tok: Option<Token> = pp_try_consume(mut st, .Name)
+        let re_tok: Option<Token> = pp_try_consume_regexp_or_wildcard(mut st, name_tok.is_none())
+
+        if name_tok.is_some() || re_tok.is_some() {
+            let prefix: str = ""
+            if char_tok is .Some(ct) {
+                let cv: view str = ct.value(st.input)
+                let matches_opt_prefix: bool = opts.prefix != 0u8
+                    && cv.len() == 1u64
+                    && cv.byte(0u64) == opts.prefix
+                if matches_opt_prefix {
+                    prefix = cv.to_owned()
+                } else {
+                    st.pending_fixed.push_str(cv)
+                }
+            }
+            pp_maybe_flush_pending(mut st)?
+            let mod_tok: Option<Token> = pp_try_consume_modifier(mut st)
+            pp_add_part(mut st, prefix, name_tok, re_tok, "", mod_tok)?
+            continue
+        }
+
+        let fixed_tok: Option<Token> = if char_tok.is_some() {
+            char_tok
+        } else {
+            pp_try_consume(mut st, .EscapedChar)
+        }
+        if fixed_tok is .Some(ft) {
+            st.pending_fixed.push_str(ft.value(st.input))
+            continue
+        }
+
+        let open_tok: Option<Token> = pp_try_consume(mut st, .Open)
+        if open_tok.is_some() {
+            let prefix: str = pp_consume_text(mut st)
+            let g_name: Option<Token> = pp_try_consume(mut st, .Name)
+            let g_re: Option<Token> = pp_try_consume_regexp_or_wildcard(mut st, g_name.is_none())
+            let suffix: str = pp_consume_text(mut st)
+            let _ = pp_consume_required(mut st, .Close)?
+            let mod_tok: Option<Token> = pp_try_consume_modifier(mut st)
+            pp_add_part(mut st, prefix, g_name, g_re, suffix, mod_tok)?
+            continue
+        }
+
+        pp_maybe_flush_pending(mut st)?
+        let _ = pp_consume_required(mut st, .End)?
+    }
+
+    st.parts
+}
+
+/// WHATWG `#generate-a-pattern-string`.
+pub fn generate_pattern_string(parts: [Part], opts: ComponentOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = parts.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let p_kind: PartKind = parts[i].kind
+        let p_mod: PartModifier = parts[i].modifier
+
+        if p_kind == .FixedText {
+            if p_mod == .None {
+                out.push_str(escape_pattern_string(parts[i].value))
+            } else {
+                out.push_byte(0x7Bu8) // '{'
+                out.push_str(escape_pattern_string(parts[i].value))
+                out.push_byte(0x7Du8) // '}'
+                out.push_str(PartModifier.as_str(p_mod))
+            }
+            i += 1u64
+            continue
+        }
+
+        let custom_name: bool = parts[i].name.len() > 0u64 && !is_ascii_digit(parts[i].name.byte(0u64))
+        let prefix_is_opt: bool = opts.prefix != 0u8
+            && parts[i].prefix.len() == 1u64
+            && parts[i].prefix.byte(0u64) == opts.prefix
+        let needs_grouping: bool = !parts[i].suffix.is_empty()
+            || (!parts[i].prefix.is_empty() && !prefix_is_opt)
+
+        if !needs_grouping
+            && custom_name
+            && p_kind == .SegmentWildcard
+            && p_mod == .None
+            && i + 1u64 < n
+            && parts[i + 1u64].prefix.is_empty()
+            && parts[i + 1u64].suffix.is_empty()
+        {
+            if parts[i + 1u64].kind == .FixedText {
+                if !parts[i + 1u64].value.is_empty() {
+                    let dec: std.text.Decoded = std.text.decode_char(parts[i + 1u64].value, 0u64)
+                    needs_grouping = is_valid_name_codepoint(dec.c, false)
+                }
+            } else if !parts[i + 1u64].name.is_empty() {
+                needs_grouping = is_ascii_digit(parts[i + 1u64].name.byte(0u64))
+            }
+        }
+
+        if !needs_grouping && parts[i].prefix.is_empty() && i > 0u64 {
+            if parts[i - 1u64].kind == .FixedText && !parts[i - 1u64].value.is_empty() && opts.prefix != 0u8 {
+                let pv: [u8] = parts[i - 1u64].value
+                if pv[pv.len() - 1u64] == opts.prefix {
+                    needs_grouping = true
+                }
+            }
+        }
+
+        if needs_grouping {
+            out.push_byte(0x7Bu8) // '{'
+        }
+        out.push_str(escape_pattern_string(parts[i].prefix))
+        if custom_name {
+            out.push_byte(0x3Au8) // ':'
+            out.push_str(parts[i].name)
+        }
+        match p_kind {
+            .FixedText => ()
+            .Regexp => {
+                out.push_byte(0x28u8)
+                out.push_str(parts[i].value)
+                out.push_byte(0x29u8)
+            }
+            .SegmentWildcard => {
+                if !custom_name {
+                    out.push_byte(0x28u8)
+                    out.push_str(generate_segment_wildcard_regexp(opts))
+                    out.push_byte(0x29u8)
+                }
+            }
+            .FullWildcard => {
+                let prev_allows_star: bool = if i == 0u64 {
+                    true
+                } else {
+                    parts[i - 1u64].kind == .FixedText || parts[i - 1u64].modifier != .None
+                }
+                if !custom_name && (prev_allows_star || needs_grouping || !parts[i].prefix.is_empty()) {
+                    out.push_byte(0x2Au8)
+                } else {
+                    out.push_byte(0x28u8)
+                    out.push_str(FULL_WILDCARD_REGEXP_VALUE)
+                    out.push_byte(0x29u8)
+                }
+            }
+        }
+        if p_kind == .SegmentWildcard && custom_name && !parts[i].suffix.is_empty() {
+            let dec: std.text.Decoded = std.text.decode_char(parts[i].suffix, 0u64)
+            if is_valid_name_codepoint(dec.c, false) {
+                out.push_byte(0x5Cu8)
+            }
+        }
+        out.push_str(escape_pattern_string(parts[i].suffix))
+        if needs_grouping {
+            out.push_byte(0x7Du8) // '}'
+        }
+        out.push_str(PartModifier.as_str(p_mod))
+        i += 1u64
+    }
+
+    out.to_str() ?? ""
+}
+
+/// WHATWG `#generate-a-regular-expression-and-name-list`.
+pub fn generate_regexp_and_names(parts: [Part], opts: ComponentOptions) -> (str, Vec<str>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let names: Vec<str> = Vec.new()
+    let seg_re: str = generate_segment_wildcard_regexp(opts)
+    out.push_byte(0x5Eu8) // '^'
+
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p_kind: PartKind = parts[i].kind
+        let p_mod: PartModifier = parts[i].modifier
+
+        if p_kind == .FixedText {
+            if p_mod == .None {
+                out.push_str(escape_regexp_string(parts[i].value))
+            } else {
+                out.push_str("(?:")
+                out.push_str(escape_regexp_string(parts[i].value))
+                out.push_byte(0x29u8)
+                out.push_str(PartModifier.as_str(p_mod))
+            }
+            i += 1u64
+            continue
+        }
+
+        names.push(parts[i].name.clone())
+        let re_val: view str = match p_kind {
+            .SegmentWildcard => seg_re[0u64..seg_re.len()]
+            .FullWildcard => FULL_WILDCARD_REGEXP_VALUE[0u64..FULL_WILDCARD_REGEXP_VALUE.len()]
+            _ => parts[i].value[0u64..parts[i].value.len()]
+        }
+
+        if parts[i].prefix.is_empty() && parts[i].suffix.is_empty() {
+            if p_mod == .None || p_mod == .Optional {
+                out.push_byte(0x28u8)
+                out.push_str(re_val)
+                out.push_byte(0x29u8)
+                out.push_str(PartModifier.as_str(p_mod))
+            } else {
+                out.push_str("((?:")
+                out.push_str(re_val)
+                out.push_byte(0x29u8)
+                out.push_str(PartModifier.as_str(p_mod))
+                out.push_byte(0x29u8)
+            }
+            i += 1u64
+            continue
+        }
+
+        let ep: str = escape_regexp_string(parts[i].prefix)
+        let es: str = escape_regexp_string(parts[i].suffix)
+        if p_mod == .None || p_mod == .Optional {
+            out.push_str("(?:")
+            out.push_str(ep)
+            out.push_byte(0x28u8)
+            out.push_str(re_val)
+            out.push_byte(0x29u8)
+            out.push_str(es)
+            out.push_byte(0x29u8)
+            out.push_str(PartModifier.as_str(p_mod))
+        } else {
+            out.push_str("(?:")
+            out.push_str(ep)
+            out.push_str("((?:")
+            out.push_str(re_val)
+            out.push_str(")(?:")
+            out.push_str(es)
+            out.push_str(ep)
+            out.push_str("(?:")
+            out.push_str(re_val)
+            out.push_str("))*)")
+            out.push_str(es)
+            out.push_byte(0x29u8)
+            if p_mod == .ZeroOrMore {
+                out.push_byte(0x3Fu8)
+            }
+        }
+        i += 1u64
+    }
+
+    out.push_byte(0x24u8) // '$'
+    (out.to_str() ?? "^$", names)
+}

@@ -1,0 +1,216 @@
+/// WHATWG URLPattern tokenizer matching `#tokenize` and `urlpattern-0.6.0/src/tokenizer.rs`.
+namespace urlpattern
+
+/// A zero-copy token referencing a byte span `[val_start..val_end]` inside the
+/// source pattern string.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    /// Start byte index in the original input where this token began.
+    pub index: u64
+    /// Start byte index of the token's semantic value slice.
+    pub val_start: u64
+    /// End byte index (exclusive) of the token's semantic value slice.
+    pub val_end: u64
+}
+
+/// Returns the token's semantic value as a `view str` borrowed from `input`.
+@inline
+pub fn Token.value(t: Token, input: str) -> view str {
+    input[t.val_start..t.val_end]
+}
+
+/// Tokenizes a WHATWG URLPattern string under `strict` (`true` = `Strict`,
+/// `false` = `Lenient` producing `TokenKind.InvalidChar`).
+pub fn tokenize(input: str, strict: bool) -> Vec<Token> fails { Error } {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let tokens: Vec<Token> = Vec.with_capacity((n >> 1u64) + 4u64)
+    let index: u64 = 0u64
+
+    while index < n {
+        let dec: std.text.Decoded = std.text.decode_char(input, index)
+        let cp: u32 = dec.c
+        let next_index: u64 = index + dec.len
+
+        if cp == 0x2Au32 {
+            // '*'
+            tokens.push(Token { kind: .Asterisk, index, val_start: index, val_end: next_index })
+            index = next_index
+            continue
+        }
+        if cp == 0x2Bu32 || cp == 0x3Fu32 {
+            // '+' or '?'
+            tokens.push(Token { kind: .OtherModifier, index, val_start: index, val_end: next_index })
+            index = next_index
+            continue
+        }
+        if cp == 0x5Cu32 {
+            // '\\'
+            if next_index >= n {
+                if strict {
+                    fail Error.IncompleteEscapeCode(index)
+                }
+                tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: next_index })
+                index = next_index
+                continue
+            }
+            let esc_start: u64 = next_index
+            let esc_dec: std.text.Decoded = std.text.decode_char(input, esc_start)
+            let esc_end: u64 = esc_start + esc_dec.len
+            tokens.push(Token { kind: .EscapedChar, index, val_start: esc_start, val_end: esc_end })
+            index = esc_end
+            continue
+        }
+        if cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x09u32 {
+            // Ignore LF, CR, TAB
+            index = next_index
+            continue
+        }
+        if cp == 0x7Bu32 {
+            // '{'
+            tokens.push(Token { kind: .Open, index, val_start: index, val_end: next_index })
+            index = next_index
+            continue
+        }
+        if cp == 0x7Du32 {
+            // '}'
+            tokens.push(Token { kind: .Close, index, val_start: index, val_end: next_index })
+            index = next_index
+            continue
+        }
+        if cp == 0x3Au32 {
+            // ':' -> Name
+            let name_start: u64 = next_index
+            let name_pos: u64 = name_start
+            while name_pos < n {
+                let nd: std.text.Decoded = std.text.decode_char(input, name_pos)
+                let first: bool = name_pos == name_start
+                if !is_valid_name_codepoint(nd.c, first) {
+                    break
+                }
+                name_pos += nd.len
+            }
+            if name_pos <= name_start {
+                if strict {
+                    fail Error.InvalidName(index)
+                }
+                tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: name_start })
+                index = name_start
+                continue
+            }
+            tokens.push(Token { kind: .Name, index, val_start: name_start, val_end: name_pos })
+            index = name_pos
+            continue
+        }
+        if cp == 0x28u32 {
+            // '(' -> Regexp
+            let depth: u64 = 1u64
+            let regexp_start: u64 = next_index
+            let regexp_pos: u64 = regexp_start
+            let had_error: bool = false
+
+            while regexp_pos < n {
+                let rd: std.text.Decoded = std.text.decode_char(input, regexp_pos)
+                let rcp: u32 = rd.c
+                let rafter: u64 = regexp_pos + rd.len
+                if rcp >= 128u32 || (regexp_pos == regexp_start && rcp == 0x3Fu32) {
+                    if strict {
+                        fail Error.InvalidRegex("must not start with ?, and may only contain ascii", index)
+                    }
+                    tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                    index = regexp_start
+                    had_error = true
+                    break
+                }
+                if rcp == 0x5Cu32 {
+                    if rafter >= n {
+                        if strict {
+                            fail Error.IncompleteEscapeCode(index)
+                        }
+                        tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                        index = regexp_start
+                        had_error = true
+                        break
+                    }
+                    let ed: std.text.Decoded = std.text.decode_char(input, rafter)
+                    if ed.c >= 128u32 {
+                        if strict {
+                            fail Error.InvalidRegex("non ascii character was escaped", index)
+                        }
+                        tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                        index = regexp_start
+                        had_error = true
+                        break
+                    }
+                    regexp_pos = rafter + ed.len
+                    continue
+                }
+                if rcp == 0x29u32 {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        regexp_pos = rafter
+                        break
+                    }
+                } else if rcp == 0x28u32 {
+                    depth += 1u64
+                    if rafter >= n {
+                        if strict {
+                            fail Error.InvalidRegex("nested groups not closed", index)
+                        }
+                        tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                        index = regexp_start
+                        had_error = true
+                        break
+                    }
+                    let nd: std.text.Decoded = std.text.decode_char(input, rafter)
+                    if nd.c != 0x3Fu32 {
+                        if strict {
+                            fail Error.InvalidRegex("nested groups must start with ?", index)
+                        }
+                        tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                        index = regexp_start
+                        had_error = true
+                        break
+                    }
+                }
+                regexp_pos = rafter
+            }
+
+            if had_error {
+                continue
+            }
+            if depth != 0u64 {
+                if strict {
+                    fail Error.InvalidRegex("missing closing )", index)
+                }
+                tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                index = regexp_start
+                continue
+            }
+            let regexp_len: u64 = regexp_pos - regexp_start - 1u64
+            if regexp_len == 0u64 {
+                if strict {
+                    fail Error.InvalidRegex("length must be > 0", index)
+                }
+                tokens.push(Token { kind: .InvalidChar, index, val_start: index, val_end: regexp_start })
+                index = regexp_start
+                continue
+            }
+            tokens.push(Token {
+                kind: .Regexp,
+                index,
+                val_start: regexp_start,
+                val_end: regexp_start + regexp_len,
+            })
+            index = regexp_pos
+            continue
+        }
+
+        tokens.push(Token { kind: .Char, index, val_start: index, val_end: next_index })
+        index = next_index
+    }
+
+    tokens.push(Token { kind: .End, index, val_start: index, val_end: index })
+    tokens
+}

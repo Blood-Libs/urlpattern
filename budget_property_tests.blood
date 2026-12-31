@@ -1,0 +1,399 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// equivalence suites (fast tiers vs reference NFA, `test` vs `exec`, canonical
+/// splitter vs full URL parser), and zero-trap arbitrary-input fuzzing.
+namespace urlpattern
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_test_url(
+    p_lit: UrlPattern,
+    p_single: UrlPattern,
+    p_seg: UrlPattern,
+    p_assets: UrlPattern,
+    p_nfa: UrlPattern,
+) -> u64 {
+    let hits: u64 = 0u64
+    if p_lit.test_url("https://api.example.com/v1/health") { hits += 1u64 }
+    if !p_lit.test_url("https://api.example.com/v1/ready") { hits += 1u64 }
+
+    if p_single.test_url("https://sub.example.com/blog/hello-world") { hits += 1u64 }
+    if !p_single.test_url("https://sub.example.com/blog/a/b") { hits += 1u64 }
+
+    if p_seg.test_url("https://api.example.com/api/v2/orgs/blood/repos/urlpattern/pulls") { hits += 1u64 }
+    if p_seg.test_url("https://api.example.com/api/v2/orgs/blood/repos/urlpattern") { hits += 1u64 }
+    if !p_seg.test_url("https://api.example.com/api/v2/orgs/blood/repos/urlpattern/a/b") { hits += 1u64 }
+
+    if p_assets.test_url("https://cdn.example.com/assets/js/vendor/app.min.js") { hits += 1u64 }
+    if !p_assets.test_url("https://cdn.example.com/assets/js/app.wasm") { hits += 1u64 }
+
+    if p_nfa.test_url("https://files.example.com/docs/a/b/c/spec") { hits += 1u64 }
+    if !p_nfa.test_url("https://files.example.com/docs") { hits += 1u64 }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_test_parsed_and_exec_misses(
+    p_seg: UrlPattern,
+    p_assets: UrlPattern,
+    p_nfa: UrlPattern,
+    u_hit: ParsedUrl,
+    u_miss: ParsedUrl,
+) -> u64 {
+    let ok: u64 = 0u64
+    if p_seg.test_parsed(u_hit) { ok += 1u64 }
+    if !p_seg.test_parsed(u_miss) { ok += 1u64 }
+    if !p_assets.test_parsed(u_hit) { ok += 1u64 }
+    if !p_nfa.test_parsed(u_hit) { ok += 1u64 }
+    // Non-matching `exec_url` and `exec_parsed` also allocate 0 heap blocks!
+    if p_seg.exec_parsed(u_miss).is_none() { ok += 1u64 }
+    if p_assets.exec_url("https://cdn.example.com/assets/app.exe").is_none() { ok += 1u64 }
+    ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_component_exec_spans(
+    p_single: UrlPattern,
+    p_seg: UrlPattern,
+    p_assets: UrlPattern,
+) -> u64 {
+    let spans: [CaptureSpan; 8] = [CaptureSpan.unmatched(); 8]
+    let matched: u64 = 0u64
+
+    if p_single.pathname_comp.matcher.exec_bytes_into("/blog/intro", mut spans, 0u64) {
+        if spans[0u64] == CaptureSpan.of(6u64, 11u64) { matched += 1u64 }
+    }
+    if p_seg.pathname_comp.matcher.exec_bytes_into("/api/v2/orgs/acme/repos/core/code", mut spans, 0u64) {
+        if spans[0u64] == CaptureSpan.of(5u64, 7u64)
+            && spans[1u64] == CaptureSpan.of(13u64, 17u64)
+            && spans[2u64] == CaptureSpan.of(24u64, 28u64)
+            && spans[3u64] == CaptureSpan.of(29u64, 33u64)
+        {
+            matched += 1u64
+        }
+    }
+    if p_seg.pathname_comp.matcher.exec_bytes_into("/api/v2/orgs/acme/repos/core", mut spans, 0u64) {
+        if !spans[3u64].matched { matched += 1u64 }
+    }
+    if p_assets.pathname_comp.matcher.exec_bytes_into("/assets/a/b/main.min.css", mut spans, 0u64) {
+        if spans[0u64] == CaptureSpan.of(8u64, 20u64) && spans[1u64] == CaptureSpan.of(21u64, 24u64) {
+            matched += 1u64
+        }
+    }
+    matched
+}
+
+test "budget_zero_alloc_test_url_all_four_tiers" {
+    let p_lit: UrlPattern = UrlPattern.parse("https://api.example.com/v1/health") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_single: UrlPattern = UrlPattern.parse("https://*.example.com/blog/:slug") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_seg: UrlPattern = UrlPattern.parse("https://api.example.com/api/:v/orgs/:org/repos/:repo/:tab?") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_assets: UrlPattern = UrlPattern.parse("https://cdn.example.com/assets/*.:ext(js|css|png|svg)") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_nfa: UrlPattern = UrlPattern.parse("https://files.example.com/docs/:parts+") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert proof_zero_alloc_test_url(p_lit, p_single, p_seg, p_assets, p_nfa) == 11u64
+}
+
+test "budget_zero_alloc_test_parsed_and_exec_misses" {
+    let p_seg: UrlPattern = UrlPattern.parse("https://api.example.com/api/:v/orgs/:org/repos/:repo/:tab?") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_assets: UrlPattern = UrlPattern.parse("https://cdn.example.com/assets/*.:ext(js|css|png|svg)") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_nfa: UrlPattern = UrlPattern.parse("https://files.example.com/docs/:parts+") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let u_hit: ParsedUrl = ParsedUrl.parse("https://api.example.com/api/v3/orgs/blood/repos/urlpattern/code") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let u_miss: ParsedUrl = ParsedUrl.parse("https://api.example.com/other/path") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert proof_zero_alloc_test_parsed_and_exec_misses(p_seg, p_assets, p_nfa, u_hit, u_miss) == 6u64
+}
+
+test "budget_zero_alloc_component_exec_spans" {
+    let p_single: UrlPattern = UrlPattern.parse("https://*.example.com/blog/:slug") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_seg: UrlPattern = UrlPattern.parse("https://api.example.com/api/:v/orgs/:org/repos/:repo/:tab?") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    let p_assets: UrlPattern = UrlPattern.parse("https://cdn.example.com/assets/*.:ext(js|css|png|svg)") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert proof_zero_alloc_component_exec_spans(p_single, p_seg, p_assets) == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Equivalence Tests
+// ---------------------------------------------------------------------------
+
+priv fn gen_path_candidate(mut t: std.Tape) -> str {
+    let segs: [str; 8] = ["api", "v1", "123", "foo.js", "bar.css", "a-b", "DEAD", "z"]
+    let n: u64 = t.pick(5u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if n == 0u64 {
+        return "/"
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(0x2Fu8)
+        out.push_str(segs[t.pick(8u64)])
+        i += 1u64
+    }
+    out.to_str() ?? "/"
+}
+
+priv fn gen_pattern_pathname(mut t: std.Tape) -> str {
+    let chunks: [str; 12] = [
+        "/api", "/:a", "/:b?", "/:c+", "/:d*", "/*",
+        "/:num(\\d+)", "/:hex([0-9a-f]+)", "/:ext(js|css|png)",
+        "/*.:kind(js|css)", "/foo", "/v1",
+    ]
+    let n: u64 = 1u64 + t.pick(4u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let used: [bool; 12] = [false; 12]
+    let i: u64 = 0u64
+    while i < n {
+        let pick: u64 = t.pick(12u64)
+        if !used[pick] {
+            used[pick] = true
+            out.push_str(chunks[pick])
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "/"
+}
+
+test "property_fast_tiers_equal_reference_nfa" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pat_str: str = gen_pattern_pathname(mut t)
+    let ic: bool = t.pick(2u64) == 1u64
+    let opts: ComponentOptions = ComponentOptions.pathname(ic)
+
+    let parts_r: Result<Vec<Part>, Error> = try parse_pattern_string(pat_str, opts, .Pathname)
+    assert parts_r.is_ok()
+    let .Ok(parts) = parts_r else { return }
+    let fast_r: Result<ComponentMatcher, Error> = try build_component_matcher(parts.view_of(), opts)
+    let ref_r: Result<CompiledNfa, Error> = try compile_parts_to_nfa(parts.view_of(), opts)
+    assert fast_r.is_ok()
+    assert ref_r.is_ok()
+    let .Ok(fast_m) = fast_r else { return }
+    let .Ok(ref_nfa) = ref_r else { return }
+
+    let ng: u64 = ref_nfa.num_groups
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let inp: str = gen_path_candidate(mut t)
+        let fast_t: bool = fast_m.test_bytes(inp)
+        let ref_t: bool = nfa_test(ref_nfa, inp)
+        assert fast_t == ref_t
+
+        let s_fast: [CaptureSpan; 16] = [CaptureSpan.unmatched(); 16]
+        let s_ref: [CaptureSpan; 16] = [CaptureSpan.unmatched(); 16]
+        let fast_e: bool = fast_m.exec_bytes_into(inp, mut s_fast, 0u64)
+        let ref_e: bool = nfa_exec_into(ref_nfa, inp, mut s_ref, 0u64)
+        assert fast_e == fast_t
+        assert ref_e == ref_t
+        if fast_e {
+            let g: u64 = 0u64
+            while g < ng && g < 16u64 {
+                assert s_fast[g] == s_ref[g]
+                g += 1u64
+            }
+        }
+        k += 1u64
+    }
+}
+
+test "property_test_equals_exec_is_some" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pat_path: str = gen_pattern_pathname(mut t)
+    let ic: bool = t.pick(2u64) == 1u64
+    let opts: UrlPatternOptions = UrlPatternOptions { ignore_case: ic }
+    let pat_r: Result<UrlPattern, Error> = try UrlPattern.from_init_with_options(
+        UrlPatternInit.empty()
+            .with_protocol("https")
+            .with_hostname("*.example.com")
+            .with_pathname(pat_path),
+        opts,
+    )
+    assert pat_r.is_ok()
+    let .Ok(pat) = pat_r else { return }
+
+    let hosts: [str; 4] = ["api.example.com", "cdn.us.example.com", "example.com", "other.org"]
+    let host: str = hosts[t.pick(4u64)]
+    let path: str = gen_path_candidate(mut t)
+    let ub: std.bytes.Bytes = std.bytes.Bytes.new()
+    ub.push_str("https://")
+    ub.push_str(host)
+    ub.push_str(path)
+    let url: str = ub.to_str() ?? "https://api.example.com/"
+
+    let t_url: bool = pat.test_url(url)
+    let e_url: Option<UrlPatternResult> = pat.exec_url(url)
+    assert t_url == e_url.is_some()
+
+    let pu_r: Result<ParsedUrl, Error> = try ParsedUrl.parse(url)
+    if pu_r is .Ok(pu) {
+        let t_p: bool = pat.test_parsed(pu)
+        let e_p: Option<UrlPatternResult> = pat.exec_parsed(pu)
+        assert t_url == t_p
+        assert t_p == e_p.is_some()
+    }
+}
+
+test "property_canonical_splitter_equals_full_parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let schemes: [str; 6] = ["http", "https", "ws", "wss", "ftp", "HTTP"]
+    let hosts: [str; 6] = ["example.com", "api-1.sub.example.org", "Example.COM", "127.0.0.1", "[::1]", "bad host"]
+    let ports: [str; 5] = ["", ":80", ":443", ":8080", ":080"]
+    let paths: [str; 6] = ["", "/", "/a/b/c", "/a/../b", "/a/./b", "/caf%C3%A9"]
+    let queries: [str; 4] = ["", "?a=1&b=2", "?q=hello%20world", "?x=a'b"]
+    let hashes: [str; 3] = ["", "#top", "#sec-1"]
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(schemes[t.pick(6u64)])
+    b.push_str("://")
+    b.push_str(hosts[t.pick(6u64)])
+    b.push_str(ports[t.pick(5u64)])
+    b.push_str(paths[t.pick(6u64)])
+    b.push_str(queries[t.pick(4u64)])
+    b.push_str(hashes[t.pick(3u64)])
+    let s: str = b.to_str() ?? ""
+    let raw: [u8] = s
+
+    let split_opt: Option<UrlSpans> = try_split_canonical_url(raw)
+    let pu_r: Result<ParsedUrl, Error> = try ParsedUrl.parse(s)
+    if split_opt is .Some(sp) {
+        assert pu_r.is_ok()
+        let .Ok(pu) = pu_r else { return }
+        let p_proto: view str = s[sp.proto_start.to_u64()..sp.proto_end.to_u64()]
+        let p_host: view str = s[sp.host_start.to_u64()..sp.host_end.to_u64()]
+        let p_port: view str = s[sp.port_start.to_u64()..sp.port_end.to_u64()]
+        let p_path: view str = if sp.implicit_root_path {
+            "/"
+        } else {
+            s[sp.path_start.to_u64()..sp.path_end.to_u64()]
+        }
+        let p_search: view str = s[sp.search_start.to_u64()..sp.search_end.to_u64()]
+        let p_hash: view str = s[sp.hash_start.to_u64()..sp.hash_end.to_u64()]
+
+        assert p_proto == pu.protocol
+        assert pu.username == ""
+        assert pu.password == ""
+        assert p_host == pu.hostname
+        assert p_port == pu.port
+        assert p_path == pu.pathname
+        assert p_search == pu.search
+        assert p_hash == pu.hash
+    } else {
+        assert split_opt.is_none()
+    }
+}
+
+priv fn gen_fuzz_ascii(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8; 32] = [
+        0x61u8, 0x62u8, 0x30u8, 0x31u8, 0x2Fu8, 0x2Eu8, 0x3Au8, 0x3Fu8,
+        0x23u8, 0x40u8, 0x2Au8, 0x2Bu8, 0x7Bu8, 0x7Du8, 0x28u8, 0x29u8,
+        0x5Bu8, 0x5Du8, 0x5Cu8, 0x7Cu8, 0x2Du8, 0x5Eu8, 0x24u8, 0x25u8,
+        0x26u8, 0x7Eu8, 0x20u8, 0x09u8, 0x0Au8, 0x5Fu8, 0x64u8, 0x69u8,
+    ]
+    let len: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        b.push_byte(alphabet[t.pick(32u64)])
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+test "fuzz_arbitrary_inputs_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pat_s: str = gen_fuzz_ascii(mut t, 36u64)
+    let url_s: str = gen_fuzz_ascii(mut t, 36u64)
+
+    let r_parse: Result<ParsedUrl, Error> = try ParsedUrl.parse(url_s)
+    assert r_parse.is_ok() || r_parse.is_err()
+
+    let r1: Result<UrlPattern, Error> = try UrlPattern.parse(pat_s)
+    if r1 is .Ok(p) {
+        let tm: bool = p.test_url(url_s)
+        let em: Option<UrlPatternResult> = p.exec_url(url_s)
+        assert tm == em.is_some()
+    }
+
+    let r2: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname(pat_s)
+    )
+    if r2 is .Ok(p2) {
+        let tm2: bool = p2.test_init(UrlPatternInit.empty().with_pathname(url_s))
+        let em2: Option<UrlPatternResult> = p2.exec_init(UrlPatternInit.empty().with_pathname(url_s))
+        assert tm2 == em2.is_some()
+    }
+}

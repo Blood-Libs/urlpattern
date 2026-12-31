@@ -1,0 +1,352 @@
+/// WHATWG URLPattern constructor string parser matching
+/// `#parse-a-constructor-string` and `urlpattern-0.6.0/src/constructor_parser.rs`.
+namespace urlpattern
+
+@derive(Copy, Eq)
+priv enum CtorState {
+    Init,
+    Protocol,
+    Authority,
+    Username,
+    Password,
+    Hostname,
+    Port,
+    Pathname,
+    Search,
+    Hash,
+    Done,
+}
+
+priv struct CtorParser {
+    pub input: str
+    pub tokens: Vec<Token>
+    pub result: UrlPatternInit
+    pub component_start: u64
+    pub token_index: u64
+    pub token_increment: u64
+    pub group_depth: u64
+    pub ipv6_depth: u64
+    pub protocol_matches_special_scheme: bool
+    pub state: CtorState
+}
+
+@inline
+priv fn cp_rewind(mut p: CtorParser) {
+    p.token_index = p.component_start
+    p.token_increment = 0u64
+}
+
+@inline
+priv fn cp_rewind_and_set(mut p: CtorParser, st: CtorState) {
+    cp_rewind(mut p)
+    p.state = st
+}
+
+@inline
+priv fn cp_safe_token(p: CtorParser, idx: u64) -> Token {
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        p.tokens[p.tokens.len() - 1u64]
+    }
+}
+
+priv fn cp_is_non_special_char(p: CtorParser, idx: u64, ch: u8) -> bool {
+    let tok: Token = cp_safe_token(p, idx)
+    if tok.val_end - tok.val_start != 1u64 {
+        return false
+    }
+    if p.input.byte(tok.val_start) != ch {
+        return false
+    }
+    tok.kind == .Char || tok.kind == .EscapedChar || tok.kind == .InvalidChar
+}
+
+@inline
+priv fn cp_is_hash_prefix(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x23u8) // '#'
+}
+
+@inline
+priv fn cp_is_protocol_suffix(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x3Au8) // ':'
+}
+
+priv fn cp_is_search_prefix(p: CtorParser) -> bool {
+    if cp_is_non_special_char(p, p.token_index, 0x3Fu8) {
+        return true
+    }
+    let tok: Token = p.tokens[p.token_index]
+    if tok.val_end - tok.val_start != 1u64 || p.input.byte(tok.val_start) != 0x3Fu8 {
+        return false
+    }
+    if p.token_index == 0u64 {
+        return true
+    }
+    let prev: Token = cp_safe_token(p, p.token_index - 1u64)
+    !(prev.kind == .Name || prev.kind == .Regexp || prev.kind == .Close || prev.kind == .Asterisk)
+}
+
+@inline
+priv fn cp_is_password_prefix(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x3Au8) // ':'
+}
+
+@inline
+priv fn cp_is_port_prefix(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x3Au8) // ':'
+}
+
+@inline
+priv fn cp_is_pathname_start(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x2Fu8) // '/'
+}
+
+@inline
+priv fn cp_is_identity_terminator(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x40u8) // '@'
+}
+
+@inline
+priv fn cp_is_ipv6_open(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x5Bu8) // '['
+}
+
+@inline
+priv fn cp_is_ipv6_close(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index, 0x5Du8) // ']'
+}
+
+@inline
+priv fn cp_next_is_authority_slashes(p: CtorParser) -> bool {
+    cp_is_non_special_char(p, p.token_index + 1u64, 0x2Fu8)
+        && cp_is_non_special_char(p, p.token_index + 2u64, 0x2Fu8)
+}
+
+priv fn cp_make_component_string(p: CtorParser) -> str {
+    let tok: Token = p.tokens[p.token_index]
+    let start_idx: u64 = cp_safe_token(p, p.component_start).index
+    let slice: view str = p.input[start_idx..tok.index]
+    slice.to_owned()
+}
+
+priv fn cp_change_state(mut p: CtorParser, new_state: CtorState, skip: u64) {
+    match p.state {
+        .Protocol => { p.result.protocol = .Some(cp_make_component_string(p)) }
+        .Username => { p.result.username = .Some(cp_make_component_string(p)) }
+        .Password => { p.result.password = .Some(cp_make_component_string(p)) }
+        .Hostname => { p.result.hostname = .Some(cp_make_component_string(p)) }
+        .Port => { p.result.port = .Some(cp_make_component_string(p)) }
+        .Pathname => { p.result.pathname = .Some(cp_make_component_string(p)) }
+        .Search => { p.result.search = .Some(cp_make_component_string(p)) }
+        .Hash => { p.result.hash = .Some(cp_make_component_string(p)) }
+        _ => ()
+    }
+
+    if p.state != .Init && new_state != .Done {
+        let from_pre_host: bool = p.state == .Protocol || p.state == .Authority
+            || p.state == .Username || p.state == .Password
+        let to_post_host: bool = new_state == .Port || new_state == .Pathname
+            || new_state == .Search || new_state == .Hash
+        if from_pre_host && to_post_host && p.result.hostname.is_none() {
+            p.result.hostname = .Some("")
+        }
+
+        let from_pre_path: bool = from_pre_host || p.state == .Hostname || p.state == .Port
+        let to_post_path: bool = new_state == .Search || new_state == .Hash
+        if from_pre_path && to_post_path && p.result.pathname.is_none() {
+            if p.protocol_matches_special_scheme {
+                p.result.pathname = .Some("/")
+            } else {
+                p.result.pathname = .Some("")
+            }
+        }
+
+        let from_pre_search: bool = from_pre_path || p.state == .Pathname
+        if from_pre_search && new_state == .Hash && p.result.search.is_none() {
+            p.result.search = .Some("")
+        }
+    }
+
+    p.state = new_state
+    p.token_index += skip
+    p.component_start = p.token_index
+    p.token_increment = 0u64
+}
+
+priv fn cp_compute_protocol_special(mut p: CtorParser) fails { Error } {
+    let proto_str: str = cp_make_component_string(p)
+    let proto_comp: Component = compile_component(
+        .Some(proto_str),
+        .Protocol,
+        ComponentOptions.default(false),
+    )?
+    if proto_comp.matches_special_scheme() {
+        p.protocol_matches_special_scheme = true
+    }
+}
+
+/// Parses a WHATWG constructor string into a `UrlPatternInit` (without requiring `base_url`).
+pub fn parse_constructor_string_raw(input: str) -> UrlPatternInit fails { Error } {
+    let tokens: Vec<Token> = tokenize(input, false)?
+    let p: CtorParser = CtorParser {
+        input: input.clone(),
+        tokens,
+        result: UrlPatternInit.empty(),
+        component_start: 0u64,
+        token_index: 0u64,
+        token_increment: 1u64,
+        group_depth: 0u64,
+        ipv6_depth: 0u64,
+        protocol_matches_special_scheme: false,
+        state: .Init,
+    }
+
+    while p.token_index < p.tokens.len() {
+        p.token_increment = 1u64
+        let cur_kind: TokenKind = p.tokens[p.token_index].kind
+
+        if cur_kind == .End {
+            if p.state == .Init {
+                cp_rewind(mut p)
+                if cp_is_hash_prefix(p) {
+                    cp_change_state(mut p, .Hash, 1u64)
+                } else if cp_is_search_prefix(p) {
+                    cp_change_state(mut p, .Search, 1u64)
+                } else {
+                    cp_change_state(mut p, .Pathname, 0u64)
+                }
+                p.token_index += p.token_increment
+                continue
+            }
+            if p.state == .Authority {
+                cp_rewind_and_set(mut p, .Hostname)
+                p.token_index += p.token_increment
+                continue
+            }
+            cp_change_state(mut p, .Done, 0u64)
+            break
+        }
+
+        if cur_kind == .Open {
+            p.group_depth += 1u64
+            p.token_index += p.token_increment
+            continue
+        }
+
+        if p.group_depth > 0u64 {
+            if cur_kind == .Close {
+                p.group_depth -= 1u64
+            } else {
+                p.token_index += p.token_increment
+                continue
+            }
+        }
+
+        match p.state {
+            .Init => {
+                if cp_is_protocol_suffix(p) {
+                    cp_rewind_and_set(mut p, .Protocol)
+                }
+            }
+            .Protocol => {
+                if cp_is_protocol_suffix(p) {
+                    cp_compute_protocol_special(mut p)?
+                    let next_st: CtorState = .Pathname
+                    let skip: u64 = 1u64
+                    if cp_next_is_authority_slashes(p) {
+                        next_st = .Authority
+                        skip = 3u64
+                    } else if p.protocol_matches_special_scheme {
+                        next_st = .Authority
+                    }
+                    cp_change_state(mut p, next_st, skip)
+                }
+            }
+            .Authority => {
+                if cp_is_identity_terminator(p) {
+                    cp_rewind_and_set(mut p, .Username)
+                } else if cp_is_pathname_start(p) || cp_is_search_prefix(p) || cp_is_hash_prefix(p) {
+                    cp_rewind_and_set(mut p, .Hostname)
+                }
+            }
+            .Username => {
+                if cp_is_password_prefix(p) {
+                    cp_change_state(mut p, .Password, 1u64)
+                } else if cp_is_identity_terminator(p) {
+                    cp_change_state(mut p, .Hostname, 1u64)
+                }
+            }
+            .Password => {
+                if cp_is_identity_terminator(p) {
+                    cp_change_state(mut p, .Hostname, 1u64)
+                }
+            }
+            .Hostname => {
+                if cp_is_ipv6_open(p) {
+                    p.ipv6_depth += 1u64
+                } else if cp_is_ipv6_close(p) {
+                    if p.ipv6_depth > 0u64 {
+                        p.ipv6_depth -= 1u64
+                    }
+                } else if cp_is_port_prefix(p) && p.ipv6_depth == 0u64 {
+                    cp_change_state(mut p, .Port, 1u64)
+                } else if cp_is_pathname_start(p) {
+                    cp_change_state(mut p, .Pathname, 0u64)
+                } else if cp_is_search_prefix(p) {
+                    cp_change_state(mut p, .Search, 1u64)
+                } else if cp_is_hash_prefix(p) {
+                    cp_change_state(mut p, .Hash, 1u64)
+                }
+            }
+            .Port => {
+                if cp_is_pathname_start(p) {
+                    cp_change_state(mut p, .Pathname, 0u64)
+                } else if cp_is_search_prefix(p) {
+                    cp_change_state(mut p, .Search, 1u64)
+                } else if cp_is_hash_prefix(p) {
+                    cp_change_state(mut p, .Hash, 1u64)
+                }
+            }
+            .Pathname => {
+                if cp_is_search_prefix(p) {
+                    cp_change_state(mut p, .Search, 1u64)
+                } else if cp_is_hash_prefix(p) {
+                    cp_change_state(mut p, .Hash, 1u64)
+                }
+            }
+            .Search => {
+                if cp_is_hash_prefix(p) {
+                    cp_change_state(mut p, .Hash, 1u64)
+                }
+            }
+            .Hash => ()
+            .Done => break
+        }
+        p.token_index += p.token_increment
+    }
+
+    if p.result.hostname.is_some() && p.result.port.is_none() {
+        p.result.port = .Some("")
+    }
+
+    p.result
+}
+
+/// Parses a WHATWG constructor string with optional `base_url` into a `UrlPatternInit`.
+/// Fails with `Error.BaseUrlRequired` if the pattern is relative and `base_url` is `.None`.
+pub fn UrlPatternInit.parse_constructor_string(
+    pattern: str,
+    base_url: Option<str>,
+) -> UrlPatternInit fails { Error } {
+    // Validate base_url up front if present (matching `quirks::process_construct_pattern_input`)
+    if base_url is .Some(b) {
+        let _ = ParsedUrl.parse(b)?
+    }
+    let init: UrlPatternInit = parse_constructor_string_raw(pattern)?
+    if base_url.is_none() && init.protocol.is_none() {
+        fail Error.BaseUrlRequired
+    }
+    init.base_url = clone_opt_str(base_url)
+    init
+}

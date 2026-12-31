@@ -1,0 +1,696 @@
+/// Core WHATWG `UrlPattern` compiler and matcher (`Component`, `UrlPattern`,
+/// `parse`, `from_init`, `test*`, `exec*`).
+namespace urlpattern
+
+// ---------------------------------------------------------------------------
+// 1. Compiled `Component`
+// ---------------------------------------------------------------------------
+
+/// A compiled URL component matcher with its canonical `pattern_string`,
+/// declared `group_name_list`, and `has_regexp_group` flag.
+pub struct Component {
+    pub pattern_string: str
+    pub group_name_list: Vec<str>
+    pub matcher: ComponentMatcher
+    pub has_regexp_group: bool
+}
+
+/// Compiles a single WHATWG URLPattern component.
+pub fn compile_component(
+    input: Option<str>,
+    canon_kind: CanonKind,
+    opts: ComponentOptions,
+) -> Component fails { Error } {
+    let raw: str = match input {
+        .Some(s) => s.clone()
+        .None => "*"
+    }
+    let parts: Vec<Part> = parse_pattern_string(raw, opts, canon_kind)?
+    let pattern_string: str = generate_pattern_string(parts.view_of(), opts)
+    let names: Vec<str> = Vec.new()
+    let has_re: bool = false
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts[i].kind != .FixedText {
+            names.push(parts[i].name.clone())
+        }
+        if parts[i].kind == .Regexp {
+            has_re = true
+        }
+        i += 1u64
+    }
+    let matcher: ComponentMatcher = build_component_matcher(parts.view_of(), opts)?
+    Component {
+        pattern_string,
+        group_name_list: names,
+        matcher,
+        has_regexp_group: has_re,
+    }
+}
+
+/// Returns `true` if this protocol component matches any WHATWG special scheme
+/// (`ftp`, `file`, `http`, `https`, `ws`, `wss`).
+pub fn Component.matches_special_scheme(c: Component) -> bool {
+    c.matcher.test_bytes("http")
+        || c.matcher.test_bytes("https")
+        || c.matcher.test_bytes("ws")
+        || c.matcher.test_bytes("wss")
+        || c.matcher.test_bytes("ftp")
+        || c.matcher.test_bytes("file")
+}
+
+priv fn build_component_result(
+    comp: Component,
+    input: str,
+    spans: [CaptureSpan],
+) -> UrlPatternComponentResult {
+    let groups: Map<str, Option<str>> = Map.new()
+    let ng: u64 = comp.group_name_list.len()
+    let i: u64 = 0u64
+    while i < ng {
+        let name: str = comp.group_name_list[i].clone()
+        let val: Option<str> = if i < spans.len() && spans[i].matched {
+            let s: u64 = spans[i].start.to_u64()
+            let e: u64 = spans[i].end.to_u64()
+            if s <= e && e <= input.len() {
+                let slice: view str = input[s..e]
+                .Some(slice.to_owned())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        groups.insert(move name, move val)
+        i += 1u64
+    }
+    UrlPatternComponentResult { input: input.clone(), groups }
+}
+
+// ---------------------------------------------------------------------------
+// 2. WHATWG `UrlPatternInit.process`
+// ---------------------------------------------------------------------------
+
+priv fn is_absolute_pathname(input: str, kind: ProcessKind) -> bool {
+    if input.is_empty() {
+        return false
+    }
+    if input.starts_with("/") {
+        return true
+    }
+    if kind == .Url {
+        return false
+    }
+    if input.len() < 2u64 {
+        return false
+    }
+    input.starts_with("\\/") || input.starts_with("{/")
+}
+
+priv fn hostname_pattern_is_ipv6_address(input: str) -> bool {
+    if input.len() < 2u64 {
+        return false
+    }
+    input.starts_with("[") || input.starts_with("{[") || input.starts_with("\\[")
+}
+
+/// WHATWG `#process-a-urlpatterninit`.
+priv fn process_urlpattern_init(
+    init: UrlPatternInit,
+    kind: ProcessKind,
+    def_all_empty: bool,
+) -> UrlPatternInit fails { Error } {
+    let res: UrlPatternInit = if def_all_empty {
+        UrlPatternInit {
+            protocol: .Some(""),
+            username: .Some(""),
+            password: .Some(""),
+            hostname: .Some(""),
+            port: .Some(""),
+            pathname: .Some(""),
+            search: .Some(""),
+            hash: .Some(""),
+            base_url: .None,
+        }
+    } else {
+        UrlPatternInit.empty()
+    }
+
+    let parsed_base: Option<ParsedUrl> = match init.base_url {
+        .Some(b_str) => {
+            let pb: ParsedUrl = ParsedUrl.parse(b_str)?
+
+            if init.protocol.is_none() {
+                res.protocol = .Some(process_base_url(pb.protocol, kind))
+            }
+            if kind != .Pattern
+                && init.protocol.is_none()
+                && init.hostname.is_none()
+                && init.port.is_none()
+                && init.username.is_none()
+            {
+                res.username = .Some(process_base_url(pb.username, kind))
+            }
+            if kind != .Pattern
+                && init.protocol.is_none()
+                && init.hostname.is_none()
+                && init.port.is_none()
+                && init.username.is_none()
+                && init.password.is_none()
+            {
+                res.password = .Some(process_base_url(pb.password, kind))
+            }
+            if init.protocol.is_none() && init.hostname.is_none() {
+                res.hostname = .Some(process_base_url(pb.hostname, kind))
+            }
+            if init.protocol.is_none() && init.hostname.is_none() && init.port.is_none() {
+                res.port = .Some(process_base_url(pb.port, kind))
+            }
+            if init.protocol.is_none()
+                && init.hostname.is_none()
+                && init.port.is_none()
+                && init.pathname.is_none()
+            {
+                res.pathname = .Some(process_base_url(pb.pathname, kind))
+            }
+            if init.protocol.is_none()
+                && init.hostname.is_none()
+                && init.port.is_none()
+                && init.pathname.is_none()
+                && init.search.is_none()
+            {
+                res.search = .Some(process_base_url(pb.search, kind))
+            }
+            if init.protocol.is_none()
+                && init.hostname.is_none()
+                && init.port.is_none()
+                && init.pathname.is_none()
+                && init.search.is_none()
+                && init.hash.is_none()
+            {
+                res.hash = .Some(process_base_url(pb.hash, kind))
+            }
+            .Some(pb)
+        }
+        .None => .None
+    }
+
+    if init.protocol is .Some(v) {
+        res.protocol = .Some(process_protocol_init(v, kind)?)
+    }
+    if init.username is .Some(v) {
+        res.username = .Some(process_username_init(v, kind))
+    }
+    if init.password is .Some(v) {
+        res.password = .Some(process_password_init(v, kind))
+    }
+    if init.hostname is .Some(v) {
+        res.hostname = .Some(process_hostname_init(v, kind)?)
+    }
+    if init.port is .Some(v) {
+        res.port = .Some(process_port_init(v, clone_opt_str(res.protocol), kind)?)
+    }
+    if init.pathname is .Some(v) {
+        let joined_path: str = v.clone()
+        if parsed_base is .Some(pb) {
+            if !pb.cannot_be_a_base && !is_absolute_pathname(v, kind) {
+                let bp: [u8] = pb.pathname
+                let last_slash: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < bp.len() {
+                    if bp[j] == 0x2Fu8 {
+                        last_slash = .Some(j)
+                    }
+                    j += 1u64
+                }
+                if last_slash is .Some(ls) {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ls + 1u64 + v.len())
+                    b.push_bytes(bp[0u64..ls + 1u64])
+                    b.push_str(v)
+                    joined_path = b.to_str() ?? ""
+                }
+            }
+        }
+        res.pathname = .Some(process_pathname_init(joined_path, clone_opt_str(res.protocol), kind))
+    }
+    if init.search is .Some(v) {
+        res.search = .Some(process_search_init(v, kind))
+    }
+    if init.hash is .Some(v) {
+        res.hash = .Some(process_hash_init(v, kind))
+    }
+
+    res
+}
+
+// ---------------------------------------------------------------------------
+// 3. `UrlPattern` Struct, Constructors, Getters & Matchers
+// ---------------------------------------------------------------------------
+
+/// A compiled WHATWG `URLPattern` matching across all 8 URL components.
+pub struct UrlPattern {
+    pub protocol_comp: Component
+    pub username_comp: Component
+    pub password_comp: Component
+    pub hostname_comp: Component
+    pub port_comp: Component
+    pub pathname_comp: Component
+    pub search_comp: Component
+    pub hash_comp: Component
+}
+
+/// Parses and compiles a WHATWG URLPattern constructor string with default options.
+pub fn UrlPattern.parse(pattern: str) -> UrlPattern fails { Error } {
+    let init: UrlPatternInit = UrlPatternInit.parse_constructor_string(pattern, .None)?
+    UrlPattern.from_init_with_options(init, UrlPatternOptions.default())?
+}
+
+/// Parses and compiles a WHATWG URLPattern constructor string with a base URL
+/// and default options.
+pub fn UrlPattern.parse_with_base(pattern: str, base_url: str) -> UrlPattern fails { Error } {
+    let init: UrlPatternInit = UrlPatternInit.parse_constructor_string(pattern, .Some(base_url.clone()))?
+    UrlPattern.from_init_with_options(init, UrlPatternOptions.default())?
+}
+
+/// Parses and compiles a WHATWG URLPattern constructor string with optional
+/// `base_url` and custom `UrlPatternOptions` (e.g. `ignore_case: true`).
+pub fn UrlPattern.parse_with_options(
+    pattern: str,
+    base_url: Option<str>,
+    options: UrlPatternOptions,
+) -> UrlPattern fails { Error } {
+    let init: UrlPatternInit = UrlPatternInit.parse_constructor_string(pattern, base_url)?
+    UrlPattern.from_init_with_options(init, options)?
+}
+
+/// Compiles a `UrlPattern` from a structured `UrlPatternInit` with default options.
+pub fn UrlPattern.from_init(init: UrlPatternInit) -> UrlPattern fails { Error } {
+    UrlPattern.from_init_with_options(init, UrlPatternOptions.default())?
+}
+
+/// Compiles a `UrlPattern` from a structured `UrlPatternInit` and `UrlPatternOptions`.
+pub fn UrlPattern.from_init_with_options(
+    init: UrlPatternInit,
+    options: UrlPatternOptions,
+) -> UrlPattern fails { Error } {
+    let processed: UrlPatternInit = process_urlpattern_init(init, .Pattern, false)?
+
+    // Elide default port when protocol is a literal special scheme
+    if processed.protocol is .Some(proto) {
+        if is_special_scheme(proto) {
+            if special_scheme_default_port(proto) is .Some(def_p) {
+                if processed.port is .Some(pv) {
+                    if pv == def_p {
+                        processed.port = .Some("")
+                    }
+                }
+            }
+        }
+    }
+
+    let protocol_comp: Component = compile_component(
+        clone_opt_str(processed.protocol),
+        .Protocol,
+        ComponentOptions.default(false),
+    )?
+
+    let host_is_ipv6: bool = match processed.hostname {
+        .Some(h) => hostname_pattern_is_ipv6_address(h)
+        .None => false
+    }
+    let hostname_comp: Component = if host_is_ipv6 {
+        compile_component(clone_opt_str(processed.hostname), .Ipv6Hostname, ComponentOptions.hostname())?
+    } else {
+        compile_component(clone_opt_str(processed.hostname), .Hostname, ComponentOptions.hostname())?
+    }
+
+    let protocol_is_empty: bool = match processed.protocol {
+        .Some(p) => p.is_empty()
+        .None => false
+    }
+    let has_leading_slash: bool = match processed.pathname {
+        .Some(p) => p.starts_with("/")
+        .None => false
+    }
+    let is_non_opaque: bool = protocol_is_empty
+        || protocol_comp.matches_special_scheme()
+        || has_leading_slash
+
+    let pathname_comp: Component = if is_non_opaque {
+        compile_component(
+            clone_opt_str(processed.pathname),
+            .Pathname,
+            ComponentOptions.pathname(options.ignore_case),
+        )?
+    } else {
+        compile_component(
+            clone_opt_str(processed.pathname),
+            .OpaquePathname,
+            ComponentOptions.default(options.ignore_case),
+        )?
+    }
+
+    let username_comp: Component = compile_component(
+        clone_opt_str(processed.username),
+        .Username,
+        ComponentOptions.default(false),
+    )?
+    let password_comp: Component = compile_component(
+        clone_opt_str(processed.password),
+        .Password,
+        ComponentOptions.default(false),
+    )?
+    let port_comp: Component = compile_component(
+        clone_opt_str(processed.port),
+        .Port,
+        ComponentOptions.default(false),
+    )?
+    let search_comp: Component = compile_component(
+        clone_opt_str(processed.search),
+        .Search,
+        ComponentOptions.default(options.ignore_case),
+    )?
+    let hash_comp: Component = compile_component(
+        clone_opt_str(processed.hash),
+        .Hash,
+        ComponentOptions.default(options.ignore_case),
+    )?
+
+    UrlPattern {
+        protocol_comp,
+        username_comp,
+        password_comp,
+        hostname_comp,
+        port_comp,
+        pathname_comp,
+        search_comp,
+        hash_comp,
+    }
+}
+
+// --- Compiled pattern string accessors ---
+
+pub fn UrlPattern.protocol(pat: UrlPattern) -> view str {
+    pat.protocol_comp.pattern_string
+}
+
+pub fn UrlPattern.username(pat: UrlPattern) -> view str {
+    pat.username_comp.pattern_string
+}
+
+pub fn UrlPattern.password(pat: UrlPattern) -> view str {
+    pat.password_comp.pattern_string
+}
+
+pub fn UrlPattern.hostname(pat: UrlPattern) -> view str {
+    pat.hostname_comp.pattern_string
+}
+
+pub fn UrlPattern.port(pat: UrlPattern) -> view str {
+    pat.port_comp.pattern_string
+}
+
+pub fn UrlPattern.pathname(pat: UrlPattern) -> view str {
+    pat.pathname_comp.pattern_string
+}
+
+pub fn UrlPattern.search(pat: UrlPattern) -> view str {
+    pat.search_comp.pattern_string
+}
+
+pub fn UrlPattern.hash(pat: UrlPattern) -> view str {
+    pat.hash_comp.pattern_string
+}
+
+/// Returns `true` if any of the 8 components contains a custom `(regexp)` group.
+pub fn UrlPattern.has_regexp_groups(pat: UrlPattern) -> bool {
+    pat.protocol_comp.has_regexp_group
+        || pat.username_comp.has_regexp_group
+        || pat.password_comp.has_regexp_group
+        || pat.hostname_comp.has_regexp_group
+        || pat.port_comp.has_regexp_group
+        || pat.pathname_comp.has_regexp_group
+        || pat.search_comp.has_regexp_group
+        || pat.hash_comp.has_regexp_group
+}
+
+// --- Zero-allocation matching helpers ---
+
+/// Tests all 8 component slices in selectivity-first order (`pathname`,
+/// `hostname`, `protocol`, `port`, `search`, `hash`, `username`, `password`)
+/// with **0 heap allocations** on Tier 0/1/2 and `<= 512`-state Tier 3 NFAs.
+@inline
+priv fn test_8_slices(
+    pat: UrlPattern,
+    proto: [u8],
+    user: [u8],
+    pass: [u8],
+    host: [u8],
+    port: [u8],
+    path: [u8],
+    search: [u8],
+    hash: [u8],
+) -> bool {
+    pat.pathname_comp.matcher.test_bytes(path)
+        && pat.hostname_comp.matcher.test_bytes(host)
+        && pat.protocol_comp.matcher.test_bytes(proto)
+        && pat.port_comp.matcher.test_bytes(port)
+        && pat.search_comp.matcher.test_bytes(search)
+        && pat.hash_comp.matcher.test_bytes(hash)
+        && pat.username_comp.matcher.test_bytes(user)
+        && pat.password_comp.matcher.test_bytes(pass)
+}
+
+/// Tests a pre-parsed `ParsedUrl` against this `UrlPattern` with **0 heap allocations**.
+pub fn UrlPattern.test_parsed(pat: UrlPattern, u: ParsedUrl) -> bool {
+    test_8_slices(
+        pat,
+        u.protocol,
+        u.username,
+        u.password,
+        u.hostname,
+        u.port,
+        u.pathname,
+        u.search,
+        u.hash,
+    )
+}
+
+/// Tests a URL string against this `UrlPattern`.
+/// Uses a **0-allocation** fast path for already-canonical ASCII HTTP/HTTPS/WS/WSS/FTP URLs,
+/// falling back automatically to full WHATWG URL parsing when normalization is required.
+/// Returns `false` if `url_str` is not a valid URL (per WHATWG spec).
+pub fn UrlPattern.test_url(pat: UrlPattern, url_str: str) -> bool {
+    let raw: [u8] = url_str
+    if try_split_canonical_url(raw) is .Some(sp) {
+        let path_bytes: [u8] = if sp.implicit_root_path {
+            "/"
+        } else {
+            raw[sp.path_start.to_u64()..sp.path_end.to_u64()]
+        }
+        return test_8_slices(
+            pat,
+            raw[sp.proto_start.to_u64()..sp.proto_end.to_u64()],
+            raw[sp.user_start.to_u64()..sp.user_end.to_u64()],
+            raw[sp.pass_start.to_u64()..sp.pass_end.to_u64()],
+            raw[sp.host_start.to_u64()..sp.host_end.to_u64()],
+            raw[sp.port_start.to_u64()..sp.port_end.to_u64()],
+            path_bytes,
+            raw[sp.search_start.to_u64()..sp.search_end.to_u64()],
+            raw[sp.hash_start.to_u64()..sp.hash_end.to_u64()],
+        )
+    }
+    test_url_slow(pat, url_str)
+}
+
+@cold
+priv fn test_url_slow(pat: UrlPattern, url_str: str) -> bool {
+    let r: Result<ParsedUrl, Error> = try ParsedUrl.parse(url_str)
+    match r {
+        .Ok(u) => pat.test_parsed(u)
+        .Err(_) => false
+    }
+}
+
+/// Tests a URL string resolved against `base_url`. Returns `false` if either URL is invalid.
+pub fn UrlPattern.test_url_with_base(pat: UrlPattern, url_str: str, base_url: str) -> bool {
+    let r: Result<ParsedUrl, Error> = try ParsedUrl.parse_with_base(url_str, base_url)
+    match r {
+        .Ok(u) => pat.test_parsed(u)
+        .Err(_) => false
+    }
+}
+
+/// Tests a structured `UrlPatternInit` match input against this pattern.
+/// Returns `false` if canonicalization or base URL parsing fails (per WHATWG spec).
+pub fn UrlPattern.test_init(pat: UrlPattern, init: UrlPatternInit) -> bool {
+    let r: Result<UrlPatternInit, Error> = try process_urlpattern_init(init, .Url, true)
+    let .Ok(p) = r else {
+        return false
+    }
+    test_8_slices(
+        pat,
+        p.protocol ?? "",
+        p.username ?? "",
+        p.password ?? "",
+        p.hostname ?? "",
+        p.port ?? "",
+        p.pathname ?? "",
+        p.search ?? "",
+        p.hash ?? "",
+    )
+}
+
+/// Tests any `MatchInput` (`Url`, `UrlWithBase`, `Parsed`, or `Init`).
+pub fn UrlPattern.test(pat: UrlPattern, input: MatchInput) -> bool {
+    match input {
+        .Url(s) => pat.test_url(s)
+        .UrlWithBase(s, b) => pat.test_url_with_base(s, b)
+        .Parsed(u) => pat.test_parsed(u)
+        .Init(init) => pat.test_init(init)
+    }
+}
+
+// --- Full `exec` returning `Option<UrlPatternResult>` ---
+
+priv fn exec_component_spans(
+    comp: Component,
+    input: str,
+) -> Option<UrlPatternComponentResult> {
+    let ng: u64 = comp.group_name_list.len()
+    if ng <= 16u64 {
+        let buf: [CaptureSpan; 16] = [CaptureSpan.unmatched(); 16]
+        if !comp.matcher.exec_bytes_into(input, mut buf, 0u64) {
+            return .None
+        }
+        return .Some(build_component_result(comp, input, buf[0u64..ng]))
+    }
+    let buf_vec: Vec<CaptureSpan> = Vec.filled(ng, CaptureSpan.unmatched())
+    if !comp.matcher.exec_bytes_into(input, mut buf_vec.items.slice_mut(0u64, ng), 0u64) {
+        return .None
+    }
+    .Some(build_component_result(comp, input, buf_vec.view_of()))
+}
+
+/// Executes this pattern against a pre-parsed `ParsedUrl`, returning
+/// `UrlPatternResult` with all 8 component inputs and capture groups.
+/// Performs **0 heap allocations on non-matches**.
+pub fn UrlPattern.exec_parsed(pat: UrlPattern, u: ParsedUrl) -> Option<UrlPatternResult> {
+    // Fast pre-check in selectivity order before allocating any `Map`s on misses!
+    if !pat.test_parsed(u) {
+        return .None
+    }
+    let .Some(r_proto) = exec_component_spans(pat.protocol_comp, u.protocol) else { return .None }
+    let .Some(r_user) = exec_component_spans(pat.username_comp, u.username) else { return .None }
+    let .Some(r_pass) = exec_component_spans(pat.password_comp, u.password) else { return .None }
+    let .Some(r_host) = exec_component_spans(pat.hostname_comp, u.hostname) else { return .None }
+    let .Some(r_port) = exec_component_spans(pat.port_comp, u.port) else { return .None }
+    let .Some(r_path) = exec_component_spans(pat.pathname_comp, u.pathname) else { return .None }
+    let .Some(r_search) = exec_component_spans(pat.search_comp, u.search) else { return .None }
+    let .Some(r_hash) = exec_component_spans(pat.hash_comp, u.hash) else { return .None }
+    .Some(UrlPatternResult {
+        protocol: r_proto,
+        username: r_user,
+        password: r_pass,
+        hostname: r_host,
+        port: r_port,
+        pathname: r_path,
+        search: r_search,
+        hash: r_hash,
+    })
+}
+
+/// Executes this pattern against a URL string. Returns `.None` on non-match or invalid URL.
+pub fn UrlPattern.exec_url(pat: UrlPattern, url_str: str) -> Option<UrlPatternResult> {
+    let raw: [u8] = url_str
+    if try_split_canonical_url(raw) is .Some(sp) {
+        let path_bytes: [u8] = if sp.implicit_root_path {
+            "/"
+        } else {
+            raw[sp.path_start.to_u64()..sp.path_end.to_u64()]
+        }
+        // Zero-allocation fast reject on non-match!
+        if !test_8_slices(
+            pat,
+            raw[sp.proto_start.to_u64()..sp.proto_end.to_u64()],
+            raw[sp.user_start.to_u64()..sp.user_end.to_u64()],
+            raw[sp.pass_start.to_u64()..sp.pass_end.to_u64()],
+            raw[sp.host_start.to_u64()..sp.host_end.to_u64()],
+            raw[sp.port_start.to_u64()..sp.port_end.to_u64()],
+            path_bytes,
+            raw[sp.search_start.to_u64()..sp.search_end.to_u64()],
+            raw[sp.hash_start.to_u64()..sp.hash_end.to_u64()],
+        ) {
+            return .None
+        }
+        let path_str: str = if sp.implicit_root_path {
+            "/"
+        } else {
+            let v: view str = url_str[sp.path_start.to_u64()..sp.path_end.to_u64()]
+            v.to_owned()
+        }
+        let p_v: view str = url_str[sp.proto_start.to_u64()..sp.proto_end.to_u64()]
+        let u_v: view str = url_str[sp.user_start.to_u64()..sp.user_end.to_u64()]
+        let pw_v: view str = url_str[sp.pass_start.to_u64()..sp.pass_end.to_u64()]
+        let h_v: view str = url_str[sp.host_start.to_u64()..sp.host_end.to_u64()]
+        let pt_v: view str = url_str[sp.port_start.to_u64()..sp.port_end.to_u64()]
+        let s_v: view str = url_str[sp.search_start.to_u64()..sp.search_end.to_u64()]
+        let hs_v: view str = url_str[sp.hash_start.to_u64()..sp.hash_end.to_u64()]
+        let parsed: ParsedUrl = ParsedUrl {
+            protocol: p_v.to_owned(),
+            username: u_v.to_owned(),
+            password: pw_v.to_owned(),
+            hostname: h_v.to_owned(),
+            port: pt_v.to_owned(),
+            pathname: path_str,
+            search: s_v.to_owned(),
+            hash: hs_v.to_owned(),
+            cannot_be_a_base: false,
+        }
+        return pat.exec_parsed(parsed)
+    }
+    let r: Result<ParsedUrl, Error> = try ParsedUrl.parse(url_str)
+    match r {
+        .Ok(u) => pat.exec_parsed(u)
+        .Err(_) => .None
+    }
+}
+
+/// Executes this pattern against a URL string resolved with `base_url`.
+pub fn UrlPattern.exec_url_with_base(pat: UrlPattern, url_str: str, base_url: str) -> Option<UrlPatternResult> {
+    let r: Result<ParsedUrl, Error> = try ParsedUrl.parse_with_base(url_str, base_url)
+    match r {
+        .Ok(u) => pat.exec_parsed(u)
+        .Err(_) => .None
+    }
+}
+
+/// Executes this pattern against a structured `UrlPatternInit` match input.
+pub fn UrlPattern.exec_init(pat: UrlPattern, init: UrlPatternInit) -> Option<UrlPatternResult> {
+    let r: Result<UrlPatternInit, Error> = try process_urlpattern_init(init, .Url, true)
+    let .Ok(p) = r else {
+        return .None
+    }
+    let parsed: ParsedUrl = ParsedUrl {
+        protocol: p.protocol ?? "",
+        username: p.username ?? "",
+        password: p.password ?? "",
+        hostname: p.hostname ?? "",
+        port: p.port ?? "",
+        pathname: p.pathname ?? "",
+        search: p.search ?? "",
+        hash: p.hash ?? "",
+        cannot_be_a_base: false,
+    }
+    pat.exec_parsed(parsed)
+}
+
+/// Executes this pattern against any `MatchInput`.
+pub fn UrlPattern.exec(pat: UrlPattern, input: MatchInput) -> Option<UrlPatternResult> {
+    match input {
+        .Url(s) => pat.exec_url(s)
+        .UrlWithBase(s, b) => pat.exec_url_with_base(s, b)
+        .Parsed(u) => pat.exec_parsed(u)
+        .Init(init) => pat.exec_init(init)
+    }
+}

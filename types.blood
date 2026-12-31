@@ -1,0 +1,371 @@
+/// Public types, error variants, options, pattern init structures, and match
+/// results for the WHATWG URLPattern API (`urlpattern`).
+namespace urlpattern
+
+/// Token categories produced by the WHATWG URLPattern tokenizer.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Open,
+    Close,
+    Regexp,
+    Name,
+    Char,
+    EscapedChar,
+    OtherModifier,
+    Asterisk,
+    End,
+    InvalidChar,
+}
+
+/// Errors returned while tokenizing, parsing, canonicalizing, or compiling a
+/// `UrlPattern` or resolving a `MatchInput`.
+@derive(Eq, Show)
+pub enum Error {
+    /// A relative constructor string was given without a base URL.
+    BaseUrlRequired,
+    /// Both a structured `UrlPatternInit` and an explicit separate `base_url` were provided.
+    BaseUrlWithInit,
+    /// A trailing backslash `\` appeared at the end of the pattern or regex.
+    IncompleteEscapeCode(u64),
+    /// A `:` group prefix was not followed by a valid identifier code point.
+    InvalidName(u64),
+    /// An inline `(regex)` token violated WHATWG URLPattern lexical rules.
+    InvalidRegex(str, u64),
+    /// The pattern parser encountered an unexpected token.
+    ExpectedToken(TokenKind, TokenKind, str),
+    /// Two capturing parts in the same component declared the same group name.
+    DuplicateName(str),
+    /// A URL or base URL failed WHATWG URL parsing or canonicalization.
+    InvalidUrl(str),
+    /// A port value could not be canonicalized or exceeded `65535`.
+    InvalidPort,
+    /// A hostname contained a forbidden host/domain code point or failed IDNA.
+    InvalidHostname,
+    /// An IPv6 hostname pattern contained invalid characters or structure.
+    InvalidIpv6Address,
+    /// An inline regular expression failed compilation or validation.
+    RegexCompileError(str),
+}
+
+/// Options controlling `UrlPattern` compilation and matching.
+@derive(Copy, Eq, Hash, Show)
+pub struct UrlPatternOptions {
+    /// When `true`, `pathname`, `search`, and `hash` match case-insensitively.
+    pub ignore_case: bool
+}
+
+/// Returns default `UrlPatternOptions` (`ignore_case: false`).
+pub fn UrlPatternOptions.default() -> UrlPatternOptions {
+    UrlPatternOptions { ignore_case: false }
+}
+
+/// Returns `UrlPatternOptions` with `ignore_case: true`.
+pub fn UrlPatternOptions.case_insensitive() -> UrlPatternOptions {
+    UrlPatternOptions { ignore_case: true }
+}
+
+/// Structured component initializer corresponding to the WHATWG `URLPatternInit`
+/// dictionary.
+@derive(Eq, Show)
+pub struct UrlPatternInit {
+    pub protocol: Option<str>
+    pub username: Option<str>
+    pub password: Option<str>
+    pub hostname: Option<str>
+    pub port: Option<str>
+    pub pathname: Option<str>
+    pub search: Option<str>
+    pub hash: Option<str>
+    pub base_url: Option<str>
+}
+
+/// Creates an empty `UrlPatternInit` with every component set to `.None`.
+pub fn UrlPatternInit.empty() -> UrlPatternInit {
+    UrlPatternInit {
+        protocol: .None,
+        username: .None,
+        password: .None,
+        hostname: .None,
+        port: .None,
+        pathname: .None,
+        search: .None,
+        hash: .None,
+        base_url: .None,
+    }
+}
+
+/// Sets `protocol` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_protocol(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.protocol = .Some(value.clone())
+    out
+}
+
+/// Sets `username` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_username(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.username = .Some(value.clone())
+    out
+}
+
+/// Sets `password` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_password(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.password = .Some(value.clone())
+    out
+}
+
+/// Sets `hostname` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_hostname(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.hostname = .Some(value.clone())
+    out
+}
+
+/// Sets `port` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_port(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.port = .Some(value.clone())
+    out
+}
+
+/// Sets `pathname` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_pathname(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.pathname = .Some(value.clone())
+    out
+}
+
+/// Sets `search` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_search(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.search = .Some(value.clone())
+    out
+}
+
+/// Sets `hash` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_hash(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.hash = .Some(value.clone())
+    out
+}
+
+/// Sets `base_url` on a `UrlPatternInit` builder-style.
+pub fn UrlPatternInit.with_base_url(move init: UrlPatternInit, value: str) -> UrlPatternInit {
+    let out: UrlPatternInit = init
+    out.base_url = .Some(value.clone())
+    out
+}
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+/// Parsed WHATWG URL components ready for repeated zero-allocation matching
+/// across any number of compiled `UrlPattern` rules.
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub protocol: str
+    pub username: str
+    pub password: str
+    pub hostname: str
+    pub port: str
+    pub pathname: str
+    pub search: str
+    pub hash: str
+    pub cannot_be_a_base: bool
+}
+
+/// Stack-only byte-offset spans for the 8 components of an already-canonical
+/// ASCII URL string, enabling zero-allocation `test_url` matching.
+@derive(Eq, Show)
+pub struct UrlSpans {
+    pub proto_start: u32
+    pub proto_end: u32
+    pub user_start: u32
+    pub user_end: u32
+    pub pass_start: u32
+    pub pass_end: u32
+    pub host_start: u32
+    pub host_end: u32
+    pub port_start: u32
+    pub port_end: u32
+    pub path_start: u32
+    pub path_end: u32
+    pub search_start: u32
+    pub search_end: u32
+    pub hash_start: u32
+    pub hash_end: u32
+    /// When `true`, `pathname` is implicitly `"/"` (omitted in the raw URL).
+    pub implicit_root_path: bool
+}
+
+/// Input accepted by `UrlPattern.test` and `UrlPattern.exec`.
+pub enum MatchInput {
+    /// A full URL string.
+    Url(str),
+    /// A relative or absolute URL string paired with a base URL string.
+    UrlWithBase(str, str),
+    /// A pre-parsed WHATWG URL (zero-allocation when passed to `test_parsed`).
+    Parsed(ParsedUrl),
+    /// A structured `UrlPatternInit` dictionary.
+    Init(UrlPatternInit),
+}
+
+/// A single component's match result (`input` + named/positional `groups`).
+pub struct UrlPatternComponentResult {
+    /// The canonicalized input string matched for this component.
+    pub input: str
+    /// Captured group values in pattern declaration order. Optional groups that
+    /// did not participate in the match map to `.None`.
+    pub groups: Map<str, Option<str>>
+}
+
+/// Looks up a captured group by name.
+/// Returns `.None` if the group does not exist or did not participate in the match.
+pub fn UrlPatternComponentResult.group(res: UrlPatternComponentResult, name: str) -> Option<str> {
+    match res.groups.get_view(name) {
+        .Some(v) => match v {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Returns `true` if group `name` exists in this component result (even if unmatched `.None`).
+pub fn UrlPatternComponentResult.has_group(res: UrlPatternComponentResult, name: str) -> bool {
+    res.groups.contains(name)
+}
+
+/// Returns the number of declared groups in this component result.
+pub fn UrlPatternComponentResult.group_count(res: UrlPatternComponentResult) -> u64 {
+    res.groups.len()
+}
+
+/// Full match result returned by `UrlPattern.exec*` across all 8 URL components.
+pub struct UrlPatternResult {
+    pub protocol: UrlPatternComponentResult
+    pub username: UrlPatternComponentResult
+    pub password: UrlPatternComponentResult
+    pub hostname: UrlPatternComponentResult
+    pub port: UrlPatternComponentResult
+    pub pathname: UrlPatternComponentResult
+    pub search: UrlPatternComponentResult
+    pub hash: UrlPatternComponentResult
+}
+
+/// Zero-allocation byte span for a single captured group.
+@derive(Copy, Eq, Hash, Show)
+pub struct CaptureSpan {
+    pub start: u32
+    pub end: u32
+    pub matched: bool
+}
+
+/// Creates an unmatched `CaptureSpan`.
+@inline
+pub fn CaptureSpan.unmatched() -> CaptureSpan {
+    CaptureSpan { start: 0u32, end: 0u32, matched: false }
+}
+
+/// Creates a matched `CaptureSpan` covering byte range `start..end`.
+@inline
+pub fn CaptureSpan.of(start: u64, end: u64) -> CaptureSpan {
+    CaptureSpan { start: start.to_u32(), end: end.to_u32(), matched: true }
+}
+
+/// WHATWG URLPattern part kinds produced by `parse_pattern_string`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PartKind {
+    FixedText,
+    Regexp,
+    SegmentWildcard,
+    FullWildcard,
+}
+
+/// WHATWG URLPattern part modifiers (`""`, `"?"`, `"*"`, `"+"`).
+@derive(Copy, Eq, Hash, Show)
+pub enum PartModifier {
+    None,
+    Optional,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+/// Converts a `PartModifier` to its canonical string suffix (`""`, `"?"`, `"*"`, `"+"`).
+@inline
+pub fn PartModifier.as_str(m: PartModifier) -> str {
+    match m {
+        .None => ""
+        .Optional => "?"
+        .ZeroOrMore => "*"
+        .OneOrMore => "+"
+    }
+}
+
+/// A parsed component pattern part matching WHATWG URLPattern `#part`.
+@derive(Eq, Show)
+pub struct Part {
+    pub kind: PartKind
+    pub value: str
+    pub modifier: PartModifier
+    pub name: str
+    pub prefix: str
+    pub suffix: str
+}
+
+/// Per-component parsing & compilation options matching WHATWG `#options-header`.
+@derive(Copy, Eq, Show)
+pub struct ComponentOptions {
+    /// Delimiter ASCII byte (`'/'` for pathname, `'.'` for hostname, `0` for none).
+    pub delimiter: u8
+    /// Automatic prefix ASCII byte (`'/'` for pathname, `0` for none).
+    pub prefix: u8
+    /// Case-insensitive matching flag (used for pathname, search, hash).
+    pub ignore_case: bool
+}
+
+/// Default `ComponentOptions` (no delimiter, no auto-prefix).
+@inline
+pub fn ComponentOptions.default(ignore_case: bool) -> ComponentOptions {
+    ComponentOptions { delimiter: 0u8, prefix: 0u8, ignore_case }
+}
+
+/// Hostname `ComponentOptions` (`delimiter: '.'`, no auto-prefix, case-sensitive).
+@inline
+pub fn ComponentOptions.hostname() -> ComponentOptions {
+    ComponentOptions { delimiter: 0x2Eu8, prefix: 0u8, ignore_case: false }
+}
+
+/// Pathname `ComponentOptions` (`delimiter: '/'`, `prefix: '/'`).
+@inline
+pub fn ComponentOptions.pathname(ignore_case: bool) -> ComponentOptions {
+    ComponentOptions { delimiter: 0x2Fu8, prefix: 0x2Fu8, ignore_case }
+}
+
+/// Identifies which canonicalization callback a component uses during pattern parsing.
+@derive(Copy, Eq, Show)
+pub enum CanonKind {
+    Protocol,
+    Username,
+    Password,
+    Hostname,
+    Ipv6Hostname,
+    Port,
+    Pathname,
+    OpaquePathname,
+    Search,
+    Hash,
+}
+
+/// Distinguishes pattern processing (`ProcessKind.Pattern`) from match-input URL
+/// processing (`ProcessKind.Url`).
+@derive(Copy, Eq, Show)
+pub enum ProcessKind {
+    Pattern,
+    Url,
+}

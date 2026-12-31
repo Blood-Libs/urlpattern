@@ -1,0 +1,588 @@
+/// Comprehensive unit, regression, tier-coverage, URL-parser, and regex-engine
+/// tests for `urlpattern`.
+namespace urlpattern
+
+// ---------------------------------------------------------------------------
+// 1. Upstream `urlpattern 0.6.0` Regression Issues
+// ---------------------------------------------------------------------------
+
+test "upstream_issue26_trailing_dot_after_param" {
+    let pat: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/:foo.")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert pat.pathname() == "/:foo."
+    assert !pat.has_regexp_groups()
+    assert pat.test_init(UrlPatternInit.empty().with_pathname("/bar."))
+    if pat.exec_init(UrlPatternInit.empty().with_pathname("/bar.")) is .Some(r) {
+        assert r.pathname.group("foo") == .Some("bar")
+    } else {
+        assert false
+    }
+}
+
+test "upstream_issue46_unicode_name_in_constructor_string" {
+    let init: UrlPatternInit = UrlPatternInit.parse_constructor_string(":café://:foo", .None) catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert init.protocol == .Some(":café")
+    assert init.hostname == .Some(":foo")
+    let pat: UrlPattern = UrlPattern.from_init(init) catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    if pat.exec_url("https://localhost/") is .Some(r) {
+        assert r.protocol.group("café") == .Some("https")
+        assert r.hostname.group("foo") == .Some("localhost")
+    } else {
+        assert false
+    }
+    // Single-label `:foo` in hostname does not cross `.` delimiter
+    assert !pat.test_url("https://example.com/")
+}
+
+test "upstream_issue54_katakana_middle_dot_in_group_name" {
+    let pat: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/:thereisa\u{30FB}middledot.")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert pat.pathname_comp.group_name_list.len() == 1u64
+    assert pat.pathname_comp.group_name_list[0u64] == "thereisa\u{30FB}middledot"
+}
+
+test "upstream_issue61_custom_protocol_non_opaque_pathname" {
+    let pat: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty()
+            .with_protocol("myhttp")
+            .with_hostname("example.com")
+            .with_pathname("/:directory/:file")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert pat.protocol() == "myhttp"
+    assert pat.hostname() == "example.com"
+    assert pat.pathname() == "/:directory/:file"
+    if pat.exec_url("myhttp://example.com/docs/readme.md") is .Some(r) {
+        assert r.pathname.group("directory") == .Some("docs")
+        assert r.pathname.group("file") == .Some("readme.md")
+    } else {
+        assert false
+    }
+
+    let myfile: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty()
+            .with_protocol("myfile")
+            .with_hostname("")
+            .with_pathname("/test")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert myfile.pathname() == "/test"
+    assert myfile.test_url("myfile:///test")
+}
+
+test "upstream_issue72_and_issue78_and_fuzz_no_crash" {
+    let p72: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("\\\n*\0")
+    )
+    assert p72.is_ok()
+
+    let p78: str = canonicalize_pathname("3\u{FFFD}/..")
+    assert p78 == "/"
+
+    // Upstream `matcher_matches_doesnt_crash`
+    let bad_input: str = "(H\\PH)e:*) (emH\\<N)E*(elNH\\PH)e\u{FFFD}{}?u"
+    let r: Result<UrlPattern, Error> = try UrlPattern.parse(bad_input)
+    let _ = r
+}
+
+test "upstream_has_regexp_groups_all_components" {
+    let p_no: UrlPattern = UrlPattern.parse("https://*.example.com/users/:id/*?q=:q#sec-*") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert !p_no.has_regexp_groups()
+
+    let p_lazy: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/(.*?)")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert p_lazy.has_regexp_groups()
+
+    let p_re_path: UrlPattern = UrlPattern.parse("https://example.com/orders/:id(\\d+)") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p_re_path.has_regexp_groups()
+
+    let p_re_host: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_hostname("(api|cdn).example.com")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert p_re_host.has_regexp_groups()
+
+    let p_re_search: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_search("page=:p([0-9]+)")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert p_re_search.has_regexp_groups()
+
+    let p_re_hash: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_hash("sec-(a|b)")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert p_re_hash.has_regexp_groups()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full Shorthand Constructor String, All 8 Components & All 4 Matcher Tiers
+// ---------------------------------------------------------------------------
+
+test "full_eight_component_shorthand_and_groups" {
+    let pat: UrlPattern = UrlPattern.parse(
+        "https://:user\\::pass@*.example.com:8080/api/:version/users/:id(\\d+)/*?page=:page#section-*"
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+
+    // Note: escaped colon inside username is not a password separator; test standard user:pass too!
+    let _ = pat
+
+    // Per WHATWG `#is-a-search-prefix`, `?` immediately after `*` is a modifier (`*?`),
+    // so `\?` starts the search component after a trailing `*`.
+    let pat2: UrlPattern = UrlPattern.parse(
+        "https://*.example.com:8080/api/:version/users/:id(\\d+)/*\\?page=:page#section-*"
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+
+    assert pat2.protocol() == "https"
+    assert pat2.hostname() == "*.example.com"
+    assert pat2.port() == "8080"
+    assert pat2.pathname() == "/api/:version/users/:id(\\d+)/*"
+    assert pat2.search() == "page=:page"
+    assert pat2.hash() == "section-*"
+    assert pat2.has_regexp_groups()
+
+    let url: str = "https://cdn.us.example.com:8080/api/v2/users/4299/profile/avatar?page=3#section-bio"
+    assert pat2.test_url(url)
+    if pat2.exec_url(url) is .Some(res) {
+        assert res.protocol.input == "https"
+        assert res.hostname.group("0") == .Some("cdn.us")
+        assert res.port.input == "8080"
+        assert res.pathname.group("version") == .Some("v2")
+        assert res.pathname.group("id") == .Some("4299")
+        assert res.pathname.group("0") == .Some("profile/avatar")
+        assert res.search.group("page") == .Some("3")
+        assert res.hash.group("0") == .Some("bio")
+    } else {
+        assert false
+    }
+
+    // Non-numeric user ID must reject
+    assert !pat2.test_url("https://cdn.example.com:8080/api/v2/users/abc/profile?page=3#section-bio")
+    // Wrong port must reject
+    assert !pat2.test_url("https://cdn.example.com:9090/api/v2/users/42/profile?page=3#section-bio")
+}
+
+test "tier2_segment_chain_routes_and_optional_tail" {
+    let repo: UrlPattern = UrlPattern.parse("https://github.com/api/:v/orgs/:org/repos/:repo/:tab?") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    // Verify compiled as Tier 2 Segments!
+    assert repo.pathname_comp.matcher is .Segments(_)
+
+    let u1: str = "https://github.com/api/v3/orgs/blood-libs/repos/urlpattern"
+    let u2: str = "https://github.com/api/v3/orgs/blood-libs/repos/urlpattern/issues"
+    let u3: str = "https://github.com/api/v3/orgs/blood-libs/repos/urlpattern/issues/extra"
+    assert repo.test_url(u1)
+    assert repo.test_url(u2)
+    assert !repo.test_url(u3)
+
+    if repo.exec_url(u1) is .Some(r1) {
+        assert r1.pathname.group("v") == .Some("v3")
+        assert r1.pathname.group("org") == .Some("blood-libs")
+        assert r1.pathname.group("repo") == .Some("urlpattern")
+        assert r1.pathname.has_group("tab")
+        assert r1.pathname.group("tab").is_none()
+    } else {
+        assert false
+    }
+
+    if repo.exec_url(u2) is .Some(r2) {
+        assert r2.pathname.group("tab") == .Some("issues")
+    } else {
+        assert false
+    }
+
+    // Static assets with greedy `*` before `.:ext(js|css|png|svg)`
+    let assets: UrlPattern = UrlPattern.parse("https://cdn.example.com/assets/*.:ext(js|css|png|svg)") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert assets.pathname_comp.matcher is .Segments(_)
+
+    if assets.exec_url("https://cdn.example.com/assets/bundles/app.min.js") is .Some(ra) {
+        assert ra.pathname.group("0") == .Some("bundles/app.min")
+        assert ra.pathname.group("ext") == .Some("js")
+    } else {
+        assert false
+    }
+    assert !assets.test_url("https://cdn.example.com/assets/bundles/app.min.wasm")
+    assert !assets.test_url("https://cdn.example.com/assets/bundles/app.js.map")
+}
+
+test "ignore_case_across_all_tiers" {
+    let opts: UrlPatternOptions = UrlPatternOptions.case_insensitive()
+
+    // Tier 0: Literal
+    let p0: UrlPattern = UrlPattern.parse_with_options("https://example.com/Docs/API?Mode=Fast#Top", .None, opts) catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p0.test_url("https://EXAMPLE.COM/docs/api?mode=fast#top")
+    assert p0.test_url("https://example.com/DOCS/API?MODE=FAST#TOP")
+
+    // Tier 1: SingleCapture
+    let p1: UrlPattern = UrlPattern.parse_with_options("https://example.com/Blog/:slug", .None, opts) catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    if p1.exec_url("https://example.com/BLOG/Hello-World") is .Some(r1) {
+        assert r1.pathname.group("slug") == .Some("Hello-World")
+    } else {
+        assert false
+    }
+
+    // Tier 2: SegmentChain with alternation + charclass
+    let p2: UrlPattern = UrlPattern.parse_with_options("https://example.com/Assets/*.:ext(js|css|svg)", .None, opts) catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    if p2.exec_url("https://example.com/ASSETS/icons/Logo.SVG") is .Some(r2) {
+        assert r2.pathname.group("0") == .Some("icons/Logo")
+        assert r2.pathname.group("ext") == .Some("SVG")
+    } else {
+        assert false
+    }
+
+    // Tier 3: FullNfa with modifier `+` and custom regex
+    let p3: UrlPattern = UrlPattern.parse_with_options("https://example.com/Files/:seg+/([a-f]+)", .None, opts) catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    if p3.exec_url("https://example.com/FILES/a/b/DEAD") is .Some(r3) {
+        assert r3.pathname.group("seg") == .Some("a/b")
+        assert r3.pathname.group("0") == .Some("DEAD")
+    } else {
+        assert false
+    }
+
+    // Username and password remain case-sensitive even under ignore_case: true (per WHATWG spec!)
+    let pu: UrlPattern = UrlPattern.from_init_with_options(
+        UrlPatternInit.empty().with_username("Admin").with_password("Secret").with_pathname("/Home"),
+        opts,
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert pu.test_init(UrlPatternInit.empty().with_username("Admin").with_password("Secret").with_pathname("/home"))
+    assert !pu.test_init(UrlPatternInit.empty().with_username("admin").with_password("Secret").with_pathname("/home"))
+    assert !pu.test_init(UrlPatternInit.empty().with_username("Admin").with_password("secret").with_pathname("/home"))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Default Port Elision, Base URL Inheritance & MatchInput Variants
+// ---------------------------------------------------------------------------
+
+test "default_port_elision_and_base_url_inheritance" {
+    let p_https: UrlPattern = UrlPattern.parse("https://example.com:443/users/:id") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p_https.port() == ""
+    assert p_https.test_url("https://example.com/users/7")
+    assert p_https.test_url("https://example.com:443/users/7")
+    assert !p_https.test_url("https://example.com:8443/users/7")
+
+    let p_ws: UrlPattern = UrlPattern.parse("ws://stream.example.com:80/live/:room") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p_ws.port() == ""
+    assert p_ws.test_url("ws://stream.example.com/live/42")
+
+    let p_ftp: UrlPattern = UrlPattern.parse("ftp://files.example.com:21/pub/*") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p_ftp.port() == ""
+    assert p_ftp.test_url("ftp://files.example.com/pub/release.tar.gz")
+
+    // Relative pattern with base URL
+    let p_rel: UrlPattern = UrlPattern.parse_with_base("items/:id", "https://shop.example.com/v1/catalog/index.html") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p_rel.protocol() == "https"
+    assert p_rel.hostname() == "shop.example.com"
+    assert p_rel.pathname() == "/v1/catalog/items/:id"
+
+    // Test unified `MatchInput` enum across all 4 variants
+    let u_parsed: ParsedUrl = ParsedUrl.parse("https://shop.example.com/v1/catalog/items/99") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert p_rel.test(.Url("https://shop.example.com/v1/catalog/items/99"))
+    assert p_rel.test(.UrlWithBase("items/99", "https://shop.example.com/v1/catalog/"))
+    assert p_rel.test(.Parsed(u_parsed))
+    assert p_rel.test(.Init(UrlPatternInit.empty().with_pathname("items/99").with_base_url("https://shop.example.com/v1/catalog/")))
+
+    if p_rel.exec(.UrlWithBase("./items/99", "https://shop.example.com/v1/catalog/home")) is .Some(r) {
+        assert r.pathname.group("id") == .Some("99")
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Built-in Regex Engine Features & Linear-Time Anti-ReDoS Guarantee
+// ---------------------------------------------------------------------------
+
+test "regex_engine_quantifiers_flags_setops_and_anti_redos" {
+    // Bounded quantifiers {n}, {n,}, {n,m} and lazy quantifiers
+    let p_date: UrlPattern = UrlPattern.parse("https://blog.example.com/:year(\\d{4})/:month(\\d{2})/:day(\\d{1,2})/:slug([a-z0-9-]{3,})") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    if p_date.exec_url("https://blog.example.com/2026/12/31/blood-urlpattern") is .Some(r) {
+        assert r.pathname.group("year") == .Some("2026")
+        assert r.pathname.group("month") == .Some("12")
+        assert r.pathname.group("day") == .Some("31")
+        assert r.pathname.group("slug") == .Some("blood-urlpattern")
+    } else {
+        assert false
+    }
+    assert !p_date.test_url("https://blog.example.com/26/12/31/blood-urlpattern")
+    assert !p_date.test_url("https://blog.example.com/2026/12/31/ab")
+
+    // Inline case-insensitive scoped group (?i:...)
+    let p_flags: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/((?i:hello))-(world)")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert p_flags.test_init(UrlPatternInit.empty().with_pathname("/HeLLo-world"))
+    assert !p_flags.test_init(UrlPatternInit.empty().with_pathname("/HeLLo-WORLD"))
+
+    // Set operations: difference (--), intersection (&&), symmetric diff (~~)
+    let p_sym: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/([[a-f]~~[d-i]])")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    assert p_sym.test_init(UrlPatternInit.empty().with_pathname("/a"))
+    assert p_sym.test_init(UrlPatternInit.empty().with_pathname("/h"))
+    assert !p_sym.test_init(UrlPatternInit.empty().with_pathname("/d"))
+    assert !p_sym.test_init(UrlPatternInit.empty().with_pathname("/f"))
+
+    // Lazy vs greedy capture splitting
+    let p_lazy: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/:a(.+?)-:b(.+)")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    if p_lazy.exec_init(UrlPatternInit.empty().with_pathname("/x-y-z")) is .Some(rl) {
+        assert rl.pathname.group("a") == .Some("x")
+        assert rl.pathname.group("b") == .Some("y-z")
+    } else {
+        assert false
+    }
+
+    // Pathological ReDoS pattern `(a+)+b` against 64 'a's must reject in linear O(N*S) time!
+    let p_redos: UrlPattern = UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/((?:a+)+b)")
+    ) catch { e => {
+        let _ = e
+        assert false
+        return
+    } }
+    let attack: str = "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !p_redos.test_init(UrlPatternInit.empty().with_pathname(attack))
+    assert p_redos.exec_init(UrlPatternInit.empty().with_pathname(attack)).is_none()
+    assert p_redos.test_init(UrlPatternInit.empty().with_pathname("/aaaaaab"))
+}
+
+// ---------------------------------------------------------------------------
+// 5. URL Parser Edge Cases (IPv4, IPv6, Relative Resolution, Errors)
+// ---------------------------------------------------------------------------
+
+test "parsed_url_ipv4_ipv6_and_relative_resolution" {
+    // IPv6 canonical RFC 5952 compression
+    let u6: ParsedUrl = ParsedUrl.parse("http://[0:0:0:0:0:0:0:1]:8080/a/b/../c") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert u6.hostname == "[::1]"
+    assert u6.port == "8080"
+    assert u6.pathname == "/a/c"
+
+    // Embedded IPv4 in IPv6
+    let u6v4: ParsedUrl = ParsedUrl.parse("http://[::ffff:192.0.2.128]/") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert u6v4.hostname == "[::ffff:c000:280]"
+
+    // Hex / shortened IPv4
+    let u4: ParsedUrl = ParsedUrl.parse("http://0x7f.1/ping") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert u4.hostname == "127.0.0.1"
+    assert u4.pathname == "/ping"
+
+    // Relative resolution against base URL
+    let r1: ParsedUrl = ParsedUrl.parse_with_base("../other?x=1#h", "https://example.com/a/b/c") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert r1.pathname == "/a/other"
+    assert r1.search == "x=1"
+    assert r1.hash == "h"
+
+    let r2: ParsedUrl = ParsedUrl.parse_with_base("//cdn.example.net/img.png", "https://example.com/a") catch {
+        e => {
+        let _ = e
+        assert false
+        return
+    }
+    }
+    assert r2.protocol == "https"
+    assert r2.hostname == "cdn.example.net"
+    assert r2.pathname == "/img.png"
+
+    // Error variants
+    let e_base: Result<UrlPattern, Error> = try UrlPattern.parse("/relative/only")
+    assert e_base is .Err(.BaseUrlRequired)
+
+    let e_dup: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/:id/:id")
+    )
+    assert e_dup.err() == .Some(.DuplicateName("id"))
+
+    let e_esc: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/foo\\")
+    )
+    assert e_esc is .Err(.IncompleteEscapeCode(_))
+
+    let e_name: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/:123")
+    )
+    assert e_name is .Err(.InvalidName(_))
+
+    let e_re: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/([z-a])")
+    )
+    assert e_re is .Err(.RegexCompileError(_))
+
+    let e_unclosed: Result<UrlPattern, Error> = try UrlPattern.from_init(
+        UrlPatternInit.empty().with_pathname("/(abc")
+    )
+    assert e_unclosed is .Err(.InvalidRegex(_, _))
+}

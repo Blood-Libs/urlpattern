@@ -1,0 +1,16 @@
+/// Pure Blood WHATWG URLPattern API parser, compiler, and matcher with full
+/// semantic parity against Deno's `urlpattern 0.6.0` (constructor string
+/// parser, `UrlPatternInit`, `UrlPatternOptions` with `ignore_case`, all 8 URL
+/// components, WHATWG canonicalization + IDNA/Punycode + IPv6, part tokenizer
+/// & compiler with `:name`, `*`, `(regex)`, `?`/`*`/`+` modifiers,
+/// `{prefix:name(re)suffix}` groups, multi-tier structured matcher +
+/// linear-time Thompson/PikeVM NFA engine, zero-alloc `test_url`/`test_parsed`,
+/// and `exec` returning `UrlPatternResult`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "urlpattern"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

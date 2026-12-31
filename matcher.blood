@@ -1,0 +1,870 @@
+/// Four-tier structured component matcher for WHATWG URLPattern:
+///
+/// - **Tier 0 (`Literal`):** exact byte compare (or ASCII case-insensitive).
+/// - **Tier 1 (`SingleCapture`):** fixed prefix/suffix + optional delimiter check
+///   (`std.bytes.find_byte`).
+/// - **Tier 2 (`SegmentChain`):** zero-allocation deterministic bytecode for
+///   multi-segment routes (`:param`, `:param?`, `:id(\d+)`, `:ext(a|b|c)`,
+///   trailing `*`, and greedy `*` before literal/alternation suffixes).
+/// - **Tier 3 (`FullNfa`):** literal prefix/suffix fast-reject + linear-time
+///   Thompson NFA (`test`, 0 heap allocs `<= 512` states) & PikeVM (`exec`).
+namespace urlpattern
+
+// ---------------------------------------------------------------------------
+// 1. Byte Matching Helpers (Exact & Case-Insensitive)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn bytes_eq(a: [u8], b: [u8], ignore_case: bool) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    if !ignore_case {
+        let i: u64 = 0u64
+        while i < n {
+            if a[i] != b[i] {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn bytes_starts_with(hay: [u8], needle: [u8], ignore_case: bool) -> bool {
+    let nlen: u64 = needle.len()
+    if hay.len() < nlen {
+        return false
+    }
+    bytes_eq(hay[0u64..nlen], needle, ignore_case)
+}
+
+@inline
+priv fn bytes_ends_with(hay: [u8], needle: [u8], ignore_case: bool) -> bool {
+    let nlen: u64 = needle.len()
+    let hlen: u64 = hay.len()
+    if hlen < nlen {
+        return false
+    }
+    bytes_eq(hay[hlen - nlen..hlen], needle, ignore_case)
+}
+
+@inline
+priv fn bytes_contains_byte(hay: [u8], needle: u8, ignore_case: bool) -> bool {
+    let n: u64 = hay.len()
+    if !ignore_case || !is_ascii_alpha(needle) {
+        return std.bytes.find_byte(hay, 0u64, n, needle) < n
+    }
+    let lo: u8 = ascii_lower(needle)
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(hay[i]) == lo {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+priv fn bytes_find_byte_from(hay: [u8], start: u64, needle: u8) -> Option<u64> {
+    let n: u64 = hay.len()
+    if start >= n {
+        return .None
+    }
+    let idx: u64 = std.bytes.find_byte(hay, start, n, needle)
+    if idx < n { .Some(idx) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tier 2 `SegmentChain` Bytecode & Pattern Analyzer
+// ---------------------------------------------------------------------------
+
+priv const SEG_LIT: u8 = 0u8           // a=lit_off, b=lit_len
+priv const SEG_PARAM_TO_DELIM: u8 = 1u8 // a=delim_byte, b=group_idx (scans 1+ bytes != delim up to delim or EOF)
+priv const SEG_CLASS_PARAM: u8 = 2u8   // a=class_idx, b=group_idx, c=min_len, d=max_len (0=unbounded)
+priv const SEG_ALT_END: u8 = 3u8       // a=alt_start, b=alt_count, c=group_idx (matches one literal alt to EOF)
+priv const SEG_OPT_TAIL: u8 = 4u8      // a=lit_off, b=lit_len, c=delim_byte, d=group_idx (optional prefix + [^delim]+ at EOF)
+priv const SEG_WILD_END: u8 = 5u8      // a=group_idx (matches rest of input to EOF)
+priv const SEG_WILD_SEP_ALT: u8 = 6u8  // a=sep_byte, b=group_idx, c=alt_start, d=alt_count (greedy .* + sep + (alt1|...) + EOF; next group = b+1)
+
+@derive(Copy, Eq, Show)
+pub struct SegStep {
+    pub op: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct AltSlice {
+    pub off: u32
+    pub len: u32
+}
+
+pub struct SegmentChain {
+    pub steps: Vec<SegStep>
+    pub lit_pool: str
+    pub alts: Vec<AltSlice>
+    pub classes: Vec<CharClass>
+    pub num_groups: u64
+    pub ignore_case: bool
+}
+
+/// Inspects a raw inline regex to see if it is a pure single character-class
+/// repetition (`\d+`, `[0-9a-f]+`, `[a-z0-9-]+`, `\d{4}`, `[0-9]{1,6}`, etc.).
+/// Returns `.Some((cc, min_len, max_len))` where `max_len == 0` means unbounded.
+priv fn try_parse_simple_class_regex(re: str, ignore_case: bool) -> Option<(CharClass, u32, u32)> {
+    let bytes: [u8] = re
+    let n: u64 = bytes.len()
+    if n < 2u64 {
+        return .None
+    }
+    let src: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        src.push(bytes[i])
+        i += 1u64
+    }
+    let p: ReParser = ReParser { src, pos: 0u64, ignore_case, dot_all: false }
+    let cc_opt: Option<CharClass> = if bytes[0u64] == 0x5Bu8 {
+        let r: Result<CharClass, Error> = try rp_parse_char_class(mut p, 0u64)
+        r.ok()
+    } else if bytes[0u64] == 0x5Cu8 && n >= 3u64 {
+        p.pos = 1u64
+        let eb: u8 = bytes[1u64]
+        if eb == 0x64u8 || eb == 0x77u8 {
+            p.pos = 2u64
+            let cc: CharClass = if eb == 0x64u8 { cc_digits() } else { cc_word() }
+            // Restrict \w fast path to ASCII-only or allow UTF-8 via matches_cp!
+            .Some(cc)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(cc) = cc_opt else {
+        return .None
+    }
+    if p.pos >= n {
+        return .None
+    }
+    let q: u8 = bytes[p.pos]
+    if q == 0x2Bu8 && p.pos + 1u64 == n {
+        // '+' greedy, unbounded
+        return .Some((cc, 1u32, 0u32))
+    }
+    if q == 0x7Bu8 {
+        p.pos += 1u64
+        let .Some(q_min) = rp_parse_uint(mut p) else { return .None }
+        if q_min == 0u64 || q_min > 256u64 {
+            return .None
+        }
+        if p.pos < n && bytes[p.pos] == 0x7Du8 && p.pos + 1u64 == n {
+            return .Some((cc, q_min.to_u32(), q_min.to_u32()))
+        }
+        if p.pos < n && bytes[p.pos] == 0x2Cu8 {
+            p.pos += 1u64
+            if p.pos < n && bytes[p.pos] == 0x7Du8 && p.pos + 1u64 == n {
+                return .Some((cc, q_min.to_u32(), 0u32))
+            }
+            if rp_parse_uint(mut p) is .Some(q_max) {
+                if p.pos < n && bytes[p.pos] == 0x7Du8 && p.pos + 1u64 == n && q_max >= q_min && q_max <= 256u64 {
+                    return .Some((cc, q_min.to_u32(), q_max.to_u32()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Inspects a raw inline regex to see if it is a pure literal alternation
+/// such as `js|css|png|svg` or `v1|v2` or `blank|sourcedoc` (no regex metachars).
+priv fn try_parse_simple_alt_regex(re: str) -> Option<Vec<str>> {
+    let bytes: [u8] = re
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return .None
+    }
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bytes[i] == 0x7Cu8 {
+            if i == start {
+                return .None // empty alternative -> let NFA handle
+            }
+            let seg: view str = re[start..i]
+            out.push(seg.to_owned())
+            start = i + 1u64
+        } else {
+            let b: u8 = bytes[i]
+            // Reject any regex metacharacter
+            if b == 0x2Eu8 || b == 0x2Au8 || b == 0x2Bu8 || b == 0x3Fu8
+                || b == 0x5Eu8 || b == 0x24u8 || b == 0x7Bu8 || b == 0x7Du8
+                || b == 0x28u8 || b == 0x29u8 || b == 0x5Bu8 || b == 0x5Du8
+                || b == 0x5Cu8
+            {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Checks the first byte guaranteed to follow part `idx` (from `parts[idx].suffix`
+/// or the next part's fixed literal / prefix), or `0` if at end of pattern.
+priv fn peek_next_fixed_byte(parts: [Part], idx: u64) -> Option<u8> {
+    if !parts[idx].suffix.is_empty() {
+        return .Some(parts[idx].suffix.byte(0u64))
+    }
+    if idx + 1u64 >= parts.len() {
+        return .Some(0u8) // EOF!
+    }
+    let nxt_kind: PartKind = parts[idx + 1u64].kind
+    let nxt_mod: PartModifier = parts[idx + 1u64].modifier
+    if nxt_kind == .FixedText && nxt_mod == .None && !parts[idx + 1u64].value.is_empty() {
+        return .Some(parts[idx + 1u64].value.byte(0u64))
+    }
+    if nxt_kind != .FixedText && (nxt_mod == .None || nxt_mod == .Optional) && !parts[idx + 1u64].prefix.is_empty() {
+        return .Some(parts[idx + 1u64].prefix.byte(0u64))
+    }
+    .None
+}
+
+priv fn push_pool_str(mut pool: std.bytes.Bytes, s: str) -> (u32, u32) {
+    let off: u32 = pool.len().to_u32()
+    pool.push_str(s)
+    (off, s.len().to_u32())
+}
+
+/// Attempts to compile `parts` into a zero-allocation deterministic Tier 2
+/// `SegmentChain`. Returns `.None` whenever a pattern needs the general Tier 3
+/// Thompson/PikeVM NFA.
+priv fn try_compile_segment_chain(parts: [Part], opts: ComponentOptions) -> Option<SegmentChain> {
+    let steps: Vec<SegStep> = Vec.new()
+    let pool: std.bytes.Bytes = std.bytes.Bytes.new()
+    let alts: Vec<AltSlice> = Vec.new()
+    let classes: Vec<CharClass> = Vec.new()
+    let group_idx: u32 = 0u32
+    let n: u64 = parts.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let p_kind: PartKind = parts[i].kind
+        let p_mod: PartModifier = parts[i].modifier
+        let is_last: bool = i + 1u64 == n
+
+        if p_kind == .FixedText {
+            if p_mod != .None {
+                return .None
+            }
+            if !parts[i].value.is_empty() {
+                let (off, len) = push_pool_str(mut pool, parts[i].value)
+                steps.push(SegStep { op: SEG_LIT, a: off, b: len, c: 0u32, d: 0u32 })
+            }
+            i += 1u64
+            continue
+        }
+
+        // Optional trailing segment wildcard `/:tab?`
+        if p_kind == .SegmentWildcard && p_mod == .Optional {
+            if !is_last || !parts[i].suffix.is_empty() || opts.delimiter == 0u8 || parts[i].prefix.is_empty() {
+                return .None
+            }
+            // Note: because prefix is non-empty and ends the pattern, if remaining == "" -> unmatched,
+            // else must start with prefix followed by 1+ chars != delim to EOF!
+            let (poff, plen) = push_pool_str(mut pool, parts[i].prefix)
+            steps.push(SegStep {
+                op: SEG_OPT_TAIL,
+                a: poff,
+                b: plen,
+                c: opts.delimiter.to_u32(),
+                d: group_idx,
+            })
+            group_idx += 1u32
+            i += 1u64
+            continue
+        }
+
+        if p_mod != .None {
+            return .None
+        }
+
+        // Emit part's required prefix
+        if !parts[i].prefix.is_empty() {
+            let (poff, plen) = push_pool_str(mut pool, parts[i].prefix)
+            steps.push(SegStep { op: SEG_LIT, a: poff, b: plen, c: 0u32, d: 0u32 })
+        }
+
+        if p_kind == .SegmentWildcard {
+            if opts.delimiter == 0u8 {
+                return .None
+            }
+            // Unambiguous iff next guaranteed byte is `opts.delimiter` or EOF!
+            // Also safe if next part is Optional trailing segment wildcard whose prefix starts with `opts.delimiter`!
+            let .Some(next_b) = peek_next_fixed_byte(parts, i) else {
+                return .None
+            }
+            if next_b != 0u8 && next_b != opts.delimiter {
+                return .None
+            }
+            steps.push(SegStep {
+                op: SEG_PARAM_TO_DELIM,
+                a: opts.delimiter.to_u32(),
+                b: group_idx,
+                c: 0u32,
+                d: 0u32,
+            })
+            group_idx += 1u32
+        } else if p_kind == .FullWildcard {
+            if is_last && parts[i].suffix.is_empty() {
+                steps.push(SegStep { op: SEG_WILD_END, a: group_idx, b: 0u32, c: 0u32, d: 0u32 })
+                group_idx += 1u32
+            } else if i + 2u64 == n
+                && parts[i].suffix.is_empty()
+                && parts[i + 1u64].kind == .FixedText
+                && parts[i + 1u64].modifier == .None
+                && parts[i + 1u64].value.len() == 1u64
+                && parts[i + 2u64 - 1u64].kind == .FixedText
+            {
+                // Handled below only for 3-part `* + sep + (alt)`; fall back otherwise
+                return .None
+            } else if i + 2u64 < n
+                && i + 3u64 == n
+                && parts[i].suffix.is_empty()
+                && parts[i + 1u64].kind == .FixedText
+                && parts[i + 1u64].modifier == .None
+                && parts[i + 1u64].value.len() == 1u64
+                && parts[i + 2u64].kind == .Regexp
+                && parts[i + 2u64].modifier == .None
+                && parts[i + 2u64].prefix.is_empty()
+                && parts[i + 2u64].suffix.is_empty()
+            {
+                // Pattern shape: `... * <1-byte-sep> :ext(alt1|alt2|...)` at end of component!
+                // Example: `/assets/*.:ext(js|css|png|svg)`
+                let .Some(alt_list) = try_parse_simple_alt_regex(parts[i + 2u64].value) else {
+                    return .None
+                }
+                let sep_b: u8 = parts[i + 1u64].value.byte(0u64)
+                // Ensure no alt contains sep_b (otherwise greedy .* could split inside alt; safe to check!)
+                let a_start: u32 = alts.len().to_u32()
+                let ai: u64 = 0u64
+                while ai < alt_list.len() {
+                    if bytes_contains_byte(alt_list[ai], sep_b, opts.ignore_case) {
+                        return .None
+                    }
+                    let (aoff, alen) = push_pool_str(mut pool, alt_list[ai])
+                    alts.push(AltSlice { off: aoff, len: alen })
+                    ai += 1u64
+                }
+                steps.push(SegStep {
+                    op: SEG_WILD_SEP_ALT,
+                    a: sep_b.to_u32(),
+                    b: group_idx,
+                    c: a_start,
+                    d: alt_list.len().to_u32(),
+                })
+                group_idx += 2u32
+                i += 3u64
+                continue
+            } else {
+                return .None
+            }
+        } else if p_kind == .Regexp {
+            // Check simple charclass repetition `:id(\d+)`, `:slug([a-z0-9-]+)`, etc.
+            if try_parse_simple_class_regex(parts[i].value, opts.ignore_case) is .Some((cc, min_l, max_l)) {
+                let .Some(next_b) = peek_next_fixed_byte(parts, i) else {
+                    return .None
+                }
+                // Safe iff followed by EOF or a byte that CANNOT match `cc`!
+                let next_matches_cc: bool = if next_b == 0u8 {
+                    false
+                } else if opts.ignore_case {
+                    cc.matches_ascii(ascii_lower(next_b)) || cc.matches_ascii(next_b)
+                } else {
+                    cc.matches_ascii(next_b)
+                }
+                if next_matches_cc {
+                    return .None
+                }
+                let cidx: u32 = classes.len().to_u32()
+                classes.push(cc)
+                steps.push(SegStep {
+                    op: SEG_CLASS_PARAM,
+                    a: cidx,
+                    b: group_idx,
+                    c: min_l,
+                    d: max_l,
+                })
+                group_idx += 1u32
+            } else if is_last && parts[i].suffix.is_empty() {
+                // Check trailing literal alternation `(js|css|png|svg)` / `(blank|sourcedoc)`
+                let .Some(alt_list) = try_parse_simple_alt_regex(parts[i].value) else {
+                    return .None
+                }
+                let a_start: u32 = alts.len().to_u32()
+                let ai: u64 = 0u64
+                while ai < alt_list.len() {
+                    let (aoff, alen) = push_pool_str(mut pool, alt_list[ai])
+                    alts.push(AltSlice { off: aoff, len: alen })
+                    ai += 1u64
+                }
+                steps.push(SegStep {
+                    op: SEG_ALT_END,
+                    a: a_start,
+                    b: alt_list.len().to_u32(),
+                    c: group_idx,
+                    d: 0u32,
+                })
+                group_idx += 1u32
+            } else {
+                return .None
+            }
+        }
+
+        // Emit part's required suffix
+        if !parts[i].suffix.is_empty() {
+            let (soff, slen) = push_pool_str(mut pool, parts[i].suffix)
+            steps.push(SegStep { op: SEG_LIT, a: soff, b: slen, c: 0u32, d: 0u32 })
+        }
+
+        i += 1u64
+    }
+
+    .Some(SegmentChain {
+        steps,
+        lit_pool: pool.to_str() ?? "",
+        alts,
+        classes,
+        num_groups: group_idx.to_u64(),
+        ignore_case: opts.ignore_case,
+    })
+}
+
+/// Zero-allocation execution of a Tier 2 `SegmentChain`.
+/// If `record_caps` is `true`, writes capture spans into `out[out_off..]`.
+priv fn run_segment_chain(
+    chain: SegmentChain,
+    input: [u8],
+    record_caps: bool,
+    mut out: [CaptureSpan],
+    out_off: u64,
+) -> bool {
+    let pool: [u8] = chain.lit_pool
+    let steps: [SegStep] = chain.steps.view_of()
+    let alts: [AltSlice] = chain.alts.view_of()
+    let classes: [CharClass] = chain.classes.view_of()
+    let ic: bool = chain.ignore_case
+    let n: u64 = input.len()
+    let pos: u64 = 0u64
+    let si: u64 = 0u64
+    let sn: u64 = steps.len()
+
+    while si < sn {
+        let st: SegStep = steps[si]
+        if st.op == SEG_LIT {
+            let off: u64 = st.a.to_u64()
+            let len: u64 = st.b.to_u64()
+            if n - pos < len {
+                return false
+            }
+            if !bytes_eq(input[pos..pos + len], pool[off..off + len], ic) {
+                return false
+            }
+            pos += len
+        } else if st.op == SEG_PARAM_TO_DELIM {
+            let delim: u8 = st.a.to_u8()
+            if pos >= n || input[pos] == delim {
+                return false
+            }
+            let start: u64 = pos
+            let end: u64 = match bytes_find_byte_from(input, pos, delim) {
+                .Some(idx) => idx
+                .None => n
+            }
+            if end == start {
+                return false
+            }
+            if record_caps {
+                let g: u64 = out_off + st.b.to_u64()
+                if g < out.len() {
+                    out[g] = CaptureSpan.of(start, end)
+                }
+            }
+            pos = end
+        } else if st.op == SEG_CLASS_PARAM {
+            let cc: CharClass = classes[st.a.to_u64()]
+            let min_l: u64 = st.c.to_u64()
+            let max_l: u64 = st.d.to_u64()
+            let start: u64 = pos
+            let matched_chars: u64 = 0u64
+            while pos < n {
+                if max_l > 0u64 && matched_chars >= max_l {
+                    break
+                }
+                let b0: u8 = input[pos]
+                if b0 < 0x80u8 {
+                    if !cc.matches_ascii(b0) {
+                        break
+                    }
+                    pos += 1u64
+                    matched_chars += 1u64
+                } else {
+                    let (cp, cp_len) = decode_utf8_at(input, pos)
+                    if !cc.matches_cp(cp) {
+                        break
+                    }
+                    pos += cp_len
+                    matched_chars += 1u64
+                }
+            }
+            if matched_chars < min_l {
+                return false
+            }
+            if record_caps {
+                let g: u64 = out_off + st.b.to_u64()
+                if g < out.len() {
+                    out[g] = CaptureSpan.of(start, pos)
+                }
+            }
+        } else if st.op == SEG_ALT_END {
+            let a_start: u64 = st.a.to_u64()
+            let a_cnt: u64 = st.b.to_u64()
+            let rem: [u8] = input[pos..n]
+            let ok: bool = false
+            let k: u64 = 0u64
+            while k < a_cnt {
+                let a: AltSlice = alts[a_start + k]
+                let aoff: u64 = a.off.to_u64()
+                let alen: u64 = a.len.to_u64()
+                if bytes_eq(rem, pool[aoff..aoff + alen], ic) {
+                    ok = true
+                    break
+                }
+                k += 1u64
+            }
+            if !ok {
+                return false
+            }
+            if record_caps {
+                let g: u64 = out_off + st.c.to_u64()
+                if g < out.len() {
+                    out[g] = CaptureSpan.of(pos, n)
+                }
+            }
+            pos = n
+        } else if st.op == SEG_OPT_TAIL {
+            let poff: u64 = st.a.to_u64()
+            let plen: u64 = st.b.to_u64()
+            let delim: u8 = st.c.to_u8()
+            if pos == n {
+                if record_caps {
+                    let g: u64 = out_off + st.d.to_u64()
+                    if g < out.len() {
+                        out[g] = CaptureSpan.unmatched()
+                    }
+                }
+            } else {
+                if n - pos <= plen {
+                    return false
+                }
+                if !bytes_eq(input[pos..pos + plen], pool[poff..poff + plen], ic) {
+                    return false
+                }
+                let cap_start: u64 = pos + plen
+                if bytes_find_byte_from(input, cap_start, delim).is_some() {
+                    return false
+                }
+                if record_caps {
+                    let g: u64 = out_off + st.d.to_u64()
+                    if g < out.len() {
+                        out[g] = CaptureSpan.of(cap_start, n)
+                    }
+                }
+                pos = n
+            }
+        } else if st.op == SEG_WILD_END {
+            if record_caps {
+                let g: u64 = out_off + st.a.to_u64()
+                if g < out.len() {
+                    out[g] = CaptureSpan.of(pos, n)
+                }
+            }
+            pos = n
+        } else if st.op == SEG_WILD_SEP_ALT {
+            // Greedy `.*` + sep + (alt1|alt2|...) at EOF
+            let sep_b: u8 = st.a.to_u8()
+            let a_start: u64 = st.c.to_u64()
+            let a_cnt: u64 = st.d.to_u64()
+            // Because no alt contains sep_b, the ONLY possible split point is the LAST `sep_b` in `input[pos..n]`!
+            let sep_pos: Option<u64> = .None
+            let j: u64 = n
+            while j > pos {
+                j -= 1u64
+                let jb: u8 = input[j]
+                if jb == sep_b || (ic && is_ascii_alpha(sep_b) && ascii_lower(jb) == ascii_lower(sep_b)) {
+                    sep_pos = .Some(j)
+                    break
+                }
+            }
+            let .Some(sp) = sep_pos else {
+                return false
+            }
+            let tail: [u8] = input[sp + 1u64..n]
+            let ok: bool = false
+            let k: u64 = 0u64
+            while k < a_cnt {
+                let a: AltSlice = alts[a_start + k]
+                let aoff: u64 = a.off.to_u64()
+                let alen: u64 = a.len.to_u64()
+                if bytes_eq(tail, pool[aoff..aoff + alen], ic) {
+                    ok = true
+                    break
+                }
+                k += 1u64
+            }
+            if !ok {
+                return false
+            }
+            if record_caps {
+                let g0: u64 = out_off + st.b.to_u64()
+                let g1: u64 = g0 + 1u64
+                if g0 < out.len() {
+                    out[g0] = CaptureSpan.of(pos, sp)
+                }
+                if g1 < out.len() {
+                    out[g1] = CaptureSpan.of(sp + 1u64, n)
+                }
+            }
+            pos = n
+        }
+        si += 1u64
+    }
+
+    pos == n
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unified Four-Tier `ComponentMatcher`
+// ---------------------------------------------------------------------------
+
+pub enum ComponentMatcher {
+    /// Tier 0: exact literal string match (0 captures).
+    Literal(str, bool),
+    /// Tier 1: prefix + single full/segment wildcard capture + suffix.
+    SingleCapture(str, str, u8, bool, bool),
+    /// Tier 2: zero-allocation deterministic segment chain.
+    Segments(SegmentChain),
+    /// Tier 3: prefix/suffix fast reject + full Thompson/PikeVM NFA.
+    FullNfa(str, str, CompiledNfa, bool),
+}
+
+priv fn is_fixed_none(p: Part) -> bool {
+    p.kind == .FixedText && p.modifier == .None
+}
+
+/// Compiles `parts` into the fastest valid `ComponentMatcher` tier while
+/// strictly validating all inline `(regex)` patterns up front.
+pub fn build_component_matcher(parts: [Part], opts: ComponentOptions) -> ComponentMatcher fails { Error } {
+    // Always validate any inline `Regexp` parts first (matching upstream `Component::compile`)
+    let vi: u64 = 0u64
+    while vi < parts.len() {
+        if parts[vi].kind == .Regexp {
+            validate_raw_regex(parts[vi].value, opts.ignore_case)?
+        }
+        vi += 1u64
+    }
+
+    let start: u64 = 0u64
+    let end: u64 = parts.len()
+    let prefix: str = ""
+    let suffix: str = ""
+
+    if start < end && is_fixed_none(parts[start]) {
+        prefix = parts[start].value.clone()
+        start += 1u64
+    }
+    if start < end && is_fixed_none(parts[end - 1u64]) {
+        suffix = parts[end - 1u64].value.clone()
+        end -= 1u64
+    }
+
+    // Tier 0: pure literal
+    if start == end {
+        let lit: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + suffix.len())
+        lit.push_str(prefix)
+        lit.push_str(suffix)
+        return .Literal(lit.to_str() ?? "", opts.ignore_case)
+    }
+
+    // Tier 1: single FullWildcard or SegmentWildcard with modifier None
+    if end - start == 1u64 {
+        let p_kind: PartKind = parts[start].kind
+        let p_mod: PartModifier = parts[start].modifier
+        if p_mod == .None && (p_kind == .FullWildcard || p_kind == .SegmentWildcard) {
+            let full_prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + parts[start].prefix.len())
+            full_prefix.push_str(prefix)
+            full_prefix.push_str(parts[start].prefix)
+            let full_suffix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parts[start].suffix.len() + suffix.len())
+            full_suffix.push_str(parts[start].suffix)
+            full_suffix.push_str(suffix)
+            let delim: u8 = if p_kind == .FullWildcard { 0u8 } else { opts.delimiter }
+            let allow_empty: bool = p_kind == .FullWildcard
+            return .SingleCapture(
+                full_prefix.to_str() ?? "",
+                full_suffix.to_str() ?? "",
+                delim,
+                allow_empty,
+                opts.ignore_case,
+            )
+        }
+    }
+
+    // Tier 2: zero-allocation deterministic SegmentChain over full parts
+    if try_compile_segment_chain(parts, opts) is .Some(chain) {
+        return .Segments(move chain)
+    }
+
+    // Tier 3: prefix/suffix stripped + compiled Thompson/PikeVM NFA over middle parts
+    let mid: Vec<Part> = Vec.with_capacity(end - start)
+    let k: u64 = start
+    while k < end {
+        mid.push(parts[k].clone())
+        k += 1u64
+    }
+    let nfa: CompiledNfa = compile_parts_to_nfa(mid.view_of(), opts)?
+    .FullNfa(prefix, suffix, move nfa, opts.ignore_case)
+}
+
+/// Zero-allocation boolean test on a single component byte slice.
+pub fn ComponentMatcher.test_bytes(m: ComponentMatcher, input: [u8]) -> bool {
+    match m {
+        .Literal(lit, ic) => bytes_eq(input, lit, ic)
+        .SingleCapture(prefix, suffix, delim, allow_empty, ic) => {
+            let plen: u64 = prefix.len()
+            let slen: u64 = suffix.len()
+            let n: u64 = input.len()
+            if n < plen + slen {
+                return false
+            }
+            if plen > 0u64 && !bytes_starts_with(input, prefix, ic) {
+                return false
+            }
+            if slen > 0u64 && !bytes_ends_with(input, suffix, ic) {
+                return false
+            }
+            let inner: [u8] = input[plen..n - slen]
+            if inner.len() == 0u64 && !allow_empty {
+                return false
+            }
+            if delim != 0u8 && bytes_contains_byte(inner, delim, ic) {
+                return false
+            }
+            true
+        }
+        .Segments(chain) => {
+            let dummy: [CaptureSpan; 1] = [CaptureSpan.unmatched(); 1]
+            run_segment_chain(chain, input, false, mut dummy, 0u64)
+        }
+        .FullNfa(prefix, suffix, nfa, ic) => {
+            let plen: u64 = prefix.len()
+            let slen: u64 = suffix.len()
+            let n: u64 = input.len()
+            if n < plen + slen {
+                return false
+            }
+            if plen > 0u64 && !bytes_starts_with(input, prefix, ic) {
+                return false
+            }
+            if slen > 0u64 && !bytes_ends_with(input, suffix, ic) {
+                return false
+            }
+            nfa_test(nfa, input[plen..n - slen])
+        }
+    }
+}
+
+/// Extracts capture spans into `out[out_off..]` relative to `input`.
+/// Returns `true` iff matched.
+pub fn ComponentMatcher.exec_bytes_into(
+    m: ComponentMatcher,
+    input: [u8],
+    mut out: [CaptureSpan],
+    out_off: u64,
+) -> bool {
+    match m {
+        .Literal(lit, ic) => bytes_eq(input, lit, ic)
+        .SingleCapture(prefix, suffix, delim, allow_empty, ic) => {
+            let plen: u64 = prefix.len()
+            let slen: u64 = suffix.len()
+            let n: u64 = input.len()
+            if n < plen + slen {
+                return false
+            }
+            if plen > 0u64 && !bytes_starts_with(input, prefix, ic) {
+                return false
+            }
+            if slen > 0u64 && !bytes_ends_with(input, suffix, ic) {
+                return false
+            }
+            let end_pos: u64 = n - slen
+            let inner: [u8] = input[plen..end_pos]
+            if inner.len() == 0u64 && !allow_empty {
+                return false
+            }
+            if delim != 0u8 && bytes_contains_byte(inner, delim, ic) {
+                return false
+            }
+            if out_off < out.len() {
+                out[out_off] = CaptureSpan.of(plen, end_pos)
+            }
+            true
+        }
+        .Segments(chain) => run_segment_chain(chain, input, true, mut out, out_off)
+        .FullNfa(prefix, suffix, nfa, ic) => {
+            let plen: u64 = prefix.len()
+            let slen: u64 = suffix.len()
+            let n: u64 = input.len()
+            if n < plen + slen {
+                return false
+            }
+            if plen > 0u64 && !bytes_starts_with(input, prefix, ic) {
+                return false
+            }
+            if slen > 0u64 && !bytes_ends_with(input, suffix, ic) {
+                return false
+            }
+            let matched: bool = nfa_exec_into(nfa, input[plen..n - slen], mut out, out_off)
+            if matched && plen > 0u64 {
+                let g: u64 = 0u64
+                let ng: u64 = nfa.num_groups
+                let p32: u32 = plen.to_u32()
+                while g < ng && out_off + g < out.len() {
+                    if out[out_off + g].matched {
+                        out[out_off + g] = CaptureSpan {
+                            start: out[out_off + g].start + p32,
+                            end: out[out_off + g].end + p32,
+                            matched: true,
+                        }
+                    }
+                    g += 1u64
+                }
+            }
+            matched
+        }
+    }
+}

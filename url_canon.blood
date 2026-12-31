@@ -1,0 +1,1968 @@
+/// Self-contained WHATWG URL parser, percent-encoder, RFC 3492 Punycode/IDNA
+/// domain canonicalizer, IPv4/IPv6 canonicalizer, component canonicalization
+/// callbacks, and zero-allocation canonical ASCII URL splitter.
+namespace urlpattern
+
+// ---------------------------------------------------------------------------
+// 1. ASCII / Hex / Percent-Encoding Helpers
+// ---------------------------------------------------------------------------
+
+priv const HEX_UPPER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+]
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+@inline
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x46u8)
+        || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+@inline
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        b - 0x41u8 + 10u8
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        b - 0x61u8 + 10u8
+    } else {
+        0xFFu8
+    }
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn is_tab_or_newline(b: u8) -> bool {
+    b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+@inline
+priv fn is_c0_or_space(b: u8) -> bool {
+    b <= 0x20u8
+}
+
+/// Percent-encode set identifiers (WHATWG URL Living Standard).
+@derive(Copy, Eq)
+priv enum EncodeSet {
+    C0Control,
+    Fragment,
+    Query,
+    SpecialQuery,
+    Path,
+    Userinfo,
+}
+
+@inline
+priv fn should_percent_encode(b: u8, set: EncodeSet) -> bool {
+    if b <= 0x1Fu8 || b >= 0x7Fu8 {
+        return true
+    }
+    match set {
+        .C0Control => false
+        .Fragment => b == 0x20u8 || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x60u8
+        .Query => b == 0x20u8 || b == 0x22u8 || b == 0x23u8 || b == 0x3Cu8 || b == 0x3Eu8
+        .SpecialQuery => b == 0x20u8 || b == 0x22u8 || b == 0x23u8 || b == 0x27u8 || b == 0x3Cu8 || b == 0x3Eu8
+        .Path => b == 0x20u8 || b == 0x22u8 || b == 0x23u8 || b == 0x3Cu8 || b == 0x3Eu8
+            || b == 0x3Fu8 || b == 0x60u8 || b == 0x7Bu8 || b == 0x7Du8
+        .Userinfo => b == 0x20u8 || b == 0x22u8 || b == 0x23u8 || b == 0x2Fu8 || b == 0x3Au8
+            || b == 0x3Bu8 || b == 0x3Cu8 || b == 0x3Du8 || b == 0x3Eu8 || b == 0x3Fu8
+            || b == 0x40u8 || b == 0x5Bu8 || b == 0x5Cu8 || b == 0x5Du8 || b == 0x5Eu8
+            || b == 0x60u8 || b == 0x7Bu8 || b == 0x7Cu8 || b == 0x7Du8
+    }
+}
+
+priv fn percent_encode_bytes_into(src: [u8], set: EncodeSet, mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if should_percent_encode(b, set) {
+            if i > run_start {
+                out.push_bytes(src[run_start..i])
+            }
+            out.push_byte(0x25u8)
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < n {
+        out.push_bytes(src[run_start..n])
+    }
+}
+
+priv fn percent_encode_str(s: str, set: EncodeSet) -> str {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let needs: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if should_percent_encode(bytes[i], set) {
+            needs = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    percent_encode_bytes_into(bytes, set, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn percent_decode_bytes(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if src[i] == 0x25u8 && i + 2u64 < n {
+            let hi: u8 = hex_val(src[i + 1u64])
+            let lo: u8 = hex_val(src[i + 2u64])
+            if hi != 0xFFu8 && lo != 0xFFu8 {
+                out.push((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn strip_tabs_newlines(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if !is_tab_or_newline(b) {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Special Schemes & Escaping Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `scheme` is a WHATWG special scheme
+/// (`http`, `https`, `ws`, `wss`, `ftp`, `file`).
+@inline
+pub fn is_special_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws"
+        || scheme == "wss" || scheme == "ftp" || scheme == "file"
+}
+
+/// Returns the default port for a WHATWG special scheme, if any.
+@inline
+pub fn special_scheme_default_port(scheme: str) -> Option<str> {
+    if scheme == "http" || scheme == "ws" {
+        .Some("80")
+    } else if scheme == "https" || scheme == "wss" {
+        .Some("443")
+    } else if scheme == "ftp" {
+        .Some("21")
+    } else {
+        .None
+    }
+}
+
+/// Escapes pattern metacharacters (`+ * ? : { } ( ) \`) for WHATWG
+/// `#escape-a-pattern-string`.
+pub fn escape_pattern_string(input: str) -> str {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let needs: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x2Bu8 || b == 0x2Au8 || b == 0x3Fu8 || b == 0x3Au8
+            || b == 0x7Bu8 || b == 0x7Du8 || b == 0x28u8 || b == 0x29u8 || b == 0x5Cu8
+        {
+            needs = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs {
+        return input.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    i = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x2Bu8 || b == 0x2Au8 || b == 0x3Fu8 || b == 0x3Au8
+            || b == 0x7Bu8 || b == 0x7Du8 || b == 0x28u8 || b == 0x29u8 || b == 0x5Cu8
+        {
+            out.push_byte(0x5Cu8)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG `#process-a-base-url-string`: escapes pattern metacharacters when
+/// `kind` is `ProcessKind.Pattern`.
+pub fn process_base_url(input: str, kind: ProcessKind) -> str {
+    match kind {
+        .Pattern => escape_pattern_string(input)
+        .Url => input.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. RFC 3492 Punycode & Domain / IPv4 / IPv6 Host Canonicalization
+// ---------------------------------------------------------------------------
+
+priv const PUNY_BASE: u64 = 36u64
+priv const PUNY_T_MIN: u64 = 1u64
+priv const PUNY_T_MAX: u64 = 26u64
+priv const PUNY_SKEW: u64 = 38u64
+priv const PUNY_DAMP: u64 = 700u64
+priv const PUNY_INITIAL_BIAS: u64 = 72u64
+priv const PUNY_INITIAL_N: u64 = 0x80u64
+
+@inline
+@overflow(wrap)
+priv fn puny_adapt(delta: u64, num_points: u64, first_time: bool) -> u64 {
+    let d: u64 = if first_time { delta / PUNY_DAMP } else { delta / 2u64 }
+    d += d / num_points
+    let k: u64 = 0u64
+    let limit: u64 = ((PUNY_BASE - PUNY_T_MIN) * PUNY_T_MAX) / 2u64
+    while d > limit {
+        d /= PUNY_BASE - PUNY_T_MIN
+        k += PUNY_BASE
+    }
+    k + (((PUNY_BASE - PUNY_T_MIN + 1u64) * d) / (d + PUNY_SKEW))
+}
+
+@inline
+priv fn puny_digit(v: u64) -> u8 {
+    if v < 26u64 {
+        (97u64 + v).to_u8()
+    } else {
+        (48u64 + (v - 26u64)).to_u8()
+    }
+}
+
+/// Encodes a single Unicode domain label to ASCII Punycode (`xn--...`).
+priv fn punycode_encode_label(label: str, mut out: std.bytes.Bytes) fails { Error } {
+    let scalars: Vec<u32> = Vec.new()
+    let has_non_ascii: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = label.len()
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(label, pos)
+        let cp: u32 = dec.c
+        let mapped: u32 = if cp >= 0x41u32 && cp <= 0x5Au32 { cp + 32u32 } else { cp }
+        if mapped >= 0x80u32 {
+            has_non_ascii = true
+        }
+        scalars.push(mapped)
+        pos += dec.len
+    }
+    if !has_non_ascii {
+        let i: u64 = 0u64
+        while i < scalars.len() {
+            out.push_byte(scalars[i].to_u8())
+            i += 1u64
+        }
+        return
+    }
+
+    out.push_str("xn--")
+    let basic_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < scalars.len() {
+        if scalars[i] < 0x80u32 {
+            out.push_byte(scalars[i].to_u8())
+            basic_count += 1u64
+        }
+        i += 1u64
+    }
+    if basic_count > 0u64 {
+        out.push_byte(0x2Du8) // '-'
+    }
+
+    let h: u64 = basic_count
+    let cur_n: u64 = PUNY_INITIAL_N
+    let delta: u64 = 0u64
+    let bias: u64 = PUNY_INITIAL_BIAS
+    let total: u64 = scalars.len()
+
+    while h < total {
+        let min_cp: u64 = 0x11_0000u64
+        let j: u64 = 0u64
+        while j < total {
+            let c: u64 = scalars[j].to_u64()
+            if c >= cur_n && c < min_cp {
+                min_cp = c
+            }
+            j += 1u64
+        }
+        if min_cp >= 0x11_0000u64 {
+            fail Error.InvalidHostname
+        }
+        let step_diff: u64 = min_cp - cur_n
+        if step_diff > (0xFFFF_FFFFu64 - delta) / (h + 1u64) {
+            fail Error.InvalidHostname
+        }
+        delta += step_diff * (h + 1u64)
+        cur_n = min_cp
+
+        j = 0u64
+        while j < total {
+            let c: u64 = scalars[j].to_u64()
+            if c < cur_n {
+                delta += 1u64
+                if delta > 0xFFFF_FFFFu64 {
+                    fail Error.InvalidHostname
+                }
+            } else if c == cur_n {
+                let q: u64 = delta
+                let k: u64 = PUNY_BASE
+                while true {
+                    let t: u64 = if k <= bias {
+                        PUNY_T_MIN
+                    } else if k >= bias + PUNY_T_MAX {
+                        PUNY_T_MAX
+                    } else {
+                        k - bias
+                    }
+                    if q < t {
+                        break
+                    }
+                    let digit: u64 = t + ((q - t) % (PUNY_BASE - t))
+                    out.push_byte(puny_digit(digit))
+                    q = (q - t) / (PUNY_BASE - t)
+                    k += PUNY_BASE
+                }
+                out.push_byte(puny_digit(q))
+                bias = puny_adapt(delta, h + 1u64, h == basic_count)
+                delta = 0u64
+                h += 1u64
+            }
+            j += 1u64
+        }
+        delta += 1u64
+        cur_n += 1u64
+    }
+}
+
+@inline
+priv fn is_forbidden_host_byte(b: u8) -> bool {
+    b <= 0x20u8 || b == 0x23u8 || b == 0x2Fu8 || b == 0x3Au8 || b == 0x3Cu8
+        || b == 0x3Eu8 || b == 0x3Fu8 || b == 0x40u8 || b == 0x5Bu8 || b == 0x5Cu8
+        || b == 0x5Du8 || b == 0x5Eu8 || b == 0x7Cu8 || b == 0x7Fu8
+}
+
+@inline
+priv fn is_forbidden_domain_byte(b: u8) -> bool {
+    is_forbidden_host_byte(b) || b == 0x25u8
+}
+
+/// Parses and formats an IPv6 address (without outer `[` `]`) into canonical
+/// RFC 5952 form (with `[` `]`).
+priv fn parse_and_format_ipv6(inner: [u8]) -> str fails { Error } {
+    let n: u64 = inner.len()
+    if n == 0u64 {
+        fail Error.InvalidIpv6Address
+    }
+    let pieces: [u16; 8] = [0u16; 8]
+    let piece_idx: u64 = 0u64
+    let compress: Option<u64> = .None
+    let i: u64 = 0u64
+
+    if inner[0u64] == 0x3Au8 {
+        if n < 2u64 || inner[1u64] != 0x3Au8 {
+            fail Error.InvalidIpv6Address
+        }
+        i = 2u64
+        piece_idx = 1u64
+        compress = .Some(1u64)
+    }
+
+    while i < n {
+        if piece_idx == 8u64 {
+            fail Error.InvalidIpv6Address
+        }
+        if inner[i] == 0x3Au8 {
+            if compress.is_some() {
+                fail Error.InvalidIpv6Address
+            }
+            i += 1u64
+            piece_idx += 1u64
+            compress = .Some(piece_idx)
+            continue
+        }
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        let start_i: u64 = i
+        while i < n && digits < 4u64 && is_ascii_hexdigit(inner[i]) {
+            val = (val << 4u32) | hex_val(inner[i]).to_u32()
+            i += 1u64
+            digits += 1u64
+        }
+        if i < n && inner[i] == 0x2Eu8 {
+            // Embedded IPv4 tail
+            if digits == 0u64 || piece_idx > 6u64 {
+                fail Error.InvalidIpv6Address
+            }
+            i = start_i
+            let dots_seen: u64 = 0u64
+            while i < n {
+                let ipv4_part: u32 = 0u32
+                let part_digits: u64 = 0u64
+                if i >= n || !is_ascii_digit(inner[i]) {
+                    fail Error.InvalidIpv6Address
+                }
+                while i < n && is_ascii_digit(inner[i]) {
+                    let d: u32 = (inner[i] - 0x30u8).to_u32()
+                    if part_digits == 1u64 && ipv4_part == 0u32 {
+                        fail Error.InvalidIpv6Address
+                    }
+                    ipv4_part = ipv4_part * 10u32 + d
+                    if ipv4_part > 255u32 {
+                        fail Error.InvalidIpv6Address
+                    }
+                    part_digits += 1u64
+                    i += 1u64
+                }
+                if dots_seen < 3u64 {
+                    if i >= n || inner[i] != 0x2Eu8 {
+                        fail Error.InvalidIpv6Address
+                    }
+                    i += 1u64
+                }
+                pieces[piece_idx] = ((pieces[piece_idx].to_u32() << 8u32) | ipv4_part).to_u16()
+                dots_seen += 1u64
+                if dots_seen == 2u64 || dots_seen == 4u64 {
+                    piece_idx += 1u64
+                }
+                if dots_seen == 4u64 {
+                    break
+                }
+            }
+            if dots_seen != 4u64 || i != n {
+                fail Error.InvalidIpv6Address
+            }
+            break
+        }
+        if digits == 0u64 {
+            fail Error.InvalidIpv6Address
+        }
+        if i < n {
+            if inner[i] != 0x3Au8 {
+                fail Error.InvalidIpv6Address
+            }
+            i += 1u64
+            if i == n {
+                fail Error.InvalidIpv6Address
+            }
+        }
+        pieces[piece_idx] = val.to_u16()
+        piece_idx += 1u64
+    }
+
+    if compress is .Some(comp) {
+        let swaps: u64 = piece_idx - comp
+        piece_idx = 7u64
+        let s: u64 = swaps
+        while piece_idx != 0u64 && s > 0u64 {
+            let src_idx: u64 = comp + s - 1u64
+            let tmp: u16 = pieces[piece_idx]
+            pieces[piece_idx] = pieces[src_idx]
+            pieces[src_idx] = tmp
+            piece_idx -= 1u64
+            s -= 1u64
+        }
+    } else if piece_idx != 8u64 {
+        fail Error.InvalidIpv6Address
+    }
+
+    // Find longest run of > 1 zeros for RFC 5952 compression
+    let best_start: u64 = 8u64
+    let best_len: u64 = 1u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let p: u64 = 0u64
+    while p < 8u64 {
+        if pieces[p] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = p
+            }
+            cur_len += 1u64
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0u64
+        }
+        p += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(42u64)
+    out.push_byte(0x5Bu8) // '['
+    let ignore_zero: bool = false
+    p = 0u64
+    while p < 8u64 {
+        if ignore_zero && pieces[p] == 0u16 {
+            p += 1u64
+            continue
+        }
+        ignore_zero = false
+        if best_start == p {
+            if p == 0u64 {
+                out.push_str("::")
+            } else {
+                out.push_byte(0x3Au8)
+            }
+            ignore_zero = true
+            p += 1u64
+            continue
+        }
+        push_hex_lower_u16(pieces[p], mut out)
+        if p != 7u64 {
+            out.push_byte(0x3Au8)
+        }
+        p += 1u64
+    }
+    out.push_byte(0x5Du8) // ']'
+    out.to_str() ?? ""
+}
+
+priv fn push_hex_lower_u16(v: u16, mut out: std.bytes.Bytes) {
+    let hex_lo: [u8; 16] = [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+    ]
+    if v == 0u16 {
+        out.push_byte(0x30u8)
+        return
+    }
+    let started: bool = false
+    let shift: u64 = 12u64
+    while true {
+        let nib: u64 = ((v.to_u64() >> shift) & 0xFu64)
+        if nib != 0u64 || started {
+            out.push_byte(hex_lo[nib])
+            started = true
+        }
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+priv fn parse_ipv4_number(part: [u8]) -> Option<u64> {
+    let n: u64 = part.len()
+    if n == 0u64 {
+        return .None
+    }
+    let radix: u64 = 10u64
+    let start: u64 = 0u64
+    if n >= 2u64 && part[0u64] == 0x30u8 && (part[1u64] == 0x78u8 || part[1u64] == 0x58u8) {
+        radix = 16u64
+        start = 2u64
+    } else if n >= 2u64 && part[0u64] == 0x30u8 {
+        radix = 8u64
+        start = 1u64
+    }
+    if start == n {
+        return .Some(0u64)
+    }
+    let val: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let b: u8 = part[i]
+        let d: u64 = if radix == 16u64 {
+            let hv: u8 = hex_val(b)
+            if hv == 0xFFu8 { return .None }
+            hv.to_u64()
+        } else if radix == 8u64 {
+            if b < 0x30u8 || b > 0x37u8 { return .None }
+            (b - 0x30u8).to_u64()
+        } else {
+            if !is_ascii_digit(b) { return .None }
+            (b - 0x30u8).to_u64()
+        }
+        if val > 0x1_0000_0000u64 {
+            return .None
+        }
+        val = val * radix + d
+        i += 1u64
+    }
+    .Some(val)
+}
+
+/// Checks if a domain ASCII string ends in a number per WHATWG `#ends-in-a-number-checker`
+/// and if so parses and formats it as a canonical IPv4 address.
+priv fn try_canonicalize_ipv4(ascii_domain: [u8]) -> Option<str> fails { Error } {
+    let n: u64 = ascii_domain.len()
+    if n == 0u64 {
+        return .None
+    }
+    // Split on '.'
+    let parts_start: [u64; 6] = [0u64; 6]
+    let parts_end: [u64; 6] = [0u64; 6]
+    let count: u64 = 0u64
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || ascii_domain[i] == 0x2Eu8 {
+            if count < 6u64 {
+                parts_start[count] = cur
+                parts_end[count] = i
+            }
+            count += 1u64
+            cur = i + 1u64
+        }
+        i += 1u64
+    }
+    if count > 5u64 {
+        return .None
+    }
+    // Trailing empty part allowed if count > 1
+    let eff_count: u64 = count
+    if eff_count > 1u64 && parts_start[eff_count - 1u64] == parts_end[eff_count - 1u64] {
+        eff_count -= 1u64
+    }
+    if eff_count == 0u64 {
+        return .None
+    }
+    // Check last non-empty part
+    let last_s: u64 = parts_start[eff_count - 1u64]
+    let last_e: u64 = parts_end[eff_count - 1u64]
+    if last_s == last_e {
+        return .None
+    }
+    let last_slice: [u8] = ascii_domain[last_s..last_e]
+    let last_is_num: bool = parse_ipv4_number(last_slice).is_some()
+    if !last_is_num {
+        // Also check all-ASCII-digits (overflowing number still counts as ending in number)
+        let all_dig: bool = true
+        let k: u64 = 0u64
+        while k < last_slice.len() {
+            if !is_ascii_digit(last_slice[k]) {
+                all_dig = false
+                break
+            }
+            k += 1u64
+        }
+        if !all_dig {
+            return .None
+        }
+    }
+    // Ends in a number: MUST be valid IPv4!
+    if eff_count > 4u64 {
+        fail Error.InvalidHostname
+    }
+    let nums: [u64; 4] = [0u64; 4]
+    let p: u64 = 0u64
+    while p < eff_count {
+        let s: u64 = parts_start[p]
+        let e: u64 = parts_end[p]
+        if parse_ipv4_number(ascii_domain[s..e]) is .Some(v) {
+            nums[p] = v
+        } else {
+            fail Error.InvalidHostname
+        }
+        p += 1u64
+    }
+    let j: u64 = 0u64
+    while j + 1u64 < eff_count {
+        if nums[j] > 255u64 {
+            fail Error.InvalidHostname
+        }
+        j += 1u64
+    }
+    let shift_bits: u64 = (5u64 - eff_count) * 8u64
+    let max_last: u64 = 1u64 << shift_bits
+    if nums[eff_count - 1u64] >= max_last {
+        fail Error.InvalidHostname
+    }
+    let ipv4: u64 = nums[eff_count - 1u64]
+    j = 0u64
+    while j + 1u64 < eff_count {
+        ipv4 += nums[j] << ((3u64 - j) * 8u64)
+        j += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u64((ipv4 >> 24u64) & 0xFFu64)
+    out.push_byte(0x2Eu8)
+    out.push_u64((ipv4 >> 16u64) & 0xFFu64)
+    out.push_byte(0x2Eu8)
+    out.push_u64((ipv4 >> 8u64) & 0xFFu64)
+    out.push_byte(0x2Eu8)
+    out.push_u64(ipv4 & 0xFFu64)
+    .Some(out.to_str() ?? "")
+}
+
+/// Canonicalizes a domain / IPv4 / IPv6 host for a special scheme.
+priv fn canonicalize_special_host(raw: [u8]) -> str fails { Error } {
+    if raw.len() == 0u64 {
+        fail Error.InvalidHostname
+    }
+    if raw[0u64] == 0x5Bu8 {
+        if raw.len() < 2u64 || raw[raw.len() - 1u64] != 0x5Du8 {
+            fail Error.InvalidIpv6Address
+        }
+        return parse_and_format_ipv6(raw[1u64..raw.len() - 1u64])?
+    }
+    // Percent-decode, then convert domain labels to ASCII (lowercase + Punycode)
+    let decoded_vec: Vec<u8> = percent_decode_bytes(raw)
+    let decoded_str: str = std.text.from_utf8_slice(decoded_vec.view_of()) catch {
+        std.Malformed { .. } => fail Error.InvalidHostname
+    }
+    let dbytes: [u8] = decoded_str
+    let dn: u64 = dbytes.len()
+    // Fast path: all ASCII
+    let all_ascii: bool = true
+    let i: u64 = 0u64
+    while i < dn {
+        let b: u8 = dbytes[i]
+        if b >= 0x80u8 {
+            all_ascii = false
+            break
+        }
+        if is_forbidden_domain_byte(b) {
+            fail Error.InvalidHostname
+        }
+        i += 1u64
+    }
+
+    let ascii_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dn + 8u64)
+    if all_ascii {
+        i = 0u64
+        while i < dn {
+            ascii_out.push_byte(ascii_lower(dbytes[i]))
+            i += 1u64
+        }
+    } else {
+        // Split labels on ASCII '.' or IDNA label separators U+3002, U+FF0E, U+FF61
+        let lbl_start: u64 = 0u64
+        let pos: u64 = 0u64
+        let first_label: bool = true
+        while pos <= dn {
+            let is_sep: bool = false
+            let sep_len: u64 = 0u64
+            if pos == dn {
+                is_sep = true
+            } else {
+                let dec: std.text.Decoded = std.text.decode_char(decoded_str, pos)
+                let cp: u32 = dec.c
+                if cp == 0x2Eu32 || cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32 {
+                    is_sep = true
+                    sep_len = dec.len
+                } else {
+                    if cp < 0x80u32 && is_forbidden_domain_byte(cp.to_u8()) {
+                        fail Error.InvalidHostname
+                    }
+                    pos += dec.len
+                }
+            }
+            if is_sep {
+                if !first_label {
+                    ascii_out.push_byte(0x2Eu8)
+                }
+                first_label = false
+                if pos > lbl_start {
+                    let lbl: view str = decoded_str[lbl_start..pos]
+                    punycode_encode_label(lbl, mut ascii_out)?
+                }
+                if pos == dn {
+                    break
+                }
+                pos += sep_len
+                lbl_start = pos
+            }
+        }
+    }
+
+    let ascii_bytes: [u8] = ascii_out.view_of()
+    if ascii_bytes.len() == 0u64 {
+        fail Error.InvalidHostname
+    }
+    i = 0u64
+    while i < ascii_bytes.len() {
+        if is_forbidden_domain_byte(ascii_bytes[i]) {
+            fail Error.InvalidHostname
+        }
+        i += 1u64
+    }
+    if try_canonicalize_ipv4(ascii_bytes)? is .Some(ipv4) {
+        return ipv4
+    }
+    ascii_out.to_str() ?? ""
+}
+
+/// Canonicalizes an opaque host (for non-special schemes with `//`).
+priv fn canonicalize_opaque_host(raw: [u8]) -> str fails { Error } {
+    if raw.len() > 0u64 && raw[0u64] == 0x5Bu8 {
+        if raw.len() < 2u64 || raw[raw.len() - 1u64] != 0x5Du8 {
+            fail Error.InvalidIpv6Address
+        }
+        return parse_and_format_ipv6(raw[1u64..raw.len() - 1u64])?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if is_forbidden_host_byte(b) && b != 0x20u8 {
+            fail Error.InvalidHostname
+        }
+        if b == 0x20u8 {
+            fail Error.InvalidHostname
+        }
+        if should_percent_encode(b, .C0Control) {
+            out.push_byte(0x25u8)
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 4. Path Dot-Segment Resolution
+// ---------------------------------------------------------------------------
+
+priv fn is_single_dot_seg(seg: [u8]) -> bool {
+    if seg.len() == 1u64 && seg[0u64] == 0x2Eu8 {
+        return true
+    }
+    if seg.len() == 3u64 && seg[0u64] == 0x25u8 && seg[1u64] == 0x32u8
+        && (seg[2u64] == 0x65u8 || seg[2u64] == 0x45u8)
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_double_dot_seg(seg: [u8]) -> bool {
+    let n: u64 = seg.len()
+    if n == 2u64 {
+        return seg[0u64] == 0x2Eu8 && seg[1u64] == 0x2Eu8
+    }
+    if n == 4u64 {
+        if seg[0u64] == 0x2Eu8 && is_single_dot_seg(seg[1u64..4u64]) {
+            return true
+        }
+        if seg[3u64] == 0x2Eu8 && is_single_dot_seg(seg[0u64..3u64]) {
+            return true
+        }
+        return false
+    }
+    if n == 6u64 {
+        return is_single_dot_seg(seg[0u64..3u64]) && is_single_dot_seg(seg[3u64..6u64])
+    }
+    false
+}
+
+/// Normalizes a hierarchical URL path (resolves `.` and `..`, converts `\` -> `/`
+/// when `is_special`, percent-encodes with `EncodeSet.Path`).
+priv fn normalize_hierarchical_path(raw: [u8], is_special: bool) -> str {
+    let segs: Vec<str> = Vec.new()
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    // Skip leading '/' (or '\' for special)
+    if i < n && (raw[i] == 0x2Fu8 || (is_special && raw[i] == 0x5Cu8)) {
+        i += 1u64
+    }
+    let seg_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let seg_start: u64 = i
+        while i < n && raw[i] != 0x2Fu8 && !(is_special && raw[i] == 0x5Cu8) {
+            i += 1u64
+        }
+        let seg: [u8] = raw[seg_start..i]
+        let at_end: bool = i == n
+        if is_double_dot_seg(seg) {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            }
+            if at_end {
+                segs.push("")
+            }
+        } else if is_single_dot_seg(seg) {
+            if at_end {
+                segs.push("")
+            }
+        } else {
+            seg_buf.clear()
+            percent_encode_bytes_into(seg, .Path, mut seg_buf)
+            segs.push(seg_buf.to_str() ?? "")
+        }
+        if at_end {
+            break
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4u64)
+    if segs.is_empty() {
+        out.push_byte(0x2Fu8)
+    } else {
+        let k: u64 = 0u64
+        while k < segs.len() {
+            out.push_byte(0x2Fu8)
+            out.push_str(segs[k])
+            k += 1u64
+        }
+    }
+    out.to_str() ?? "/"
+}
+
+// ---------------------------------------------------------------------------
+// 5. WHATWG URLPattern Component Canonicalization Callbacks
+// ---------------------------------------------------------------------------
+
+/// WHATWG `#canonicalize-a-protocol`.
+pub fn canonicalize_protocol(value: str) -> str fails { Error } {
+    if value.is_empty() {
+        return ""
+    }
+    let stripped: Vec<u8> = strip_tabs_newlines(value)
+    let bytes: [u8] = stripped.view_of()
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end && is_c0_or_space(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && is_c0_or_space(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    if start >= end || !is_ascii_alpha(bytes[start]) {
+        fail Error.InvalidUrl("invalid protocol")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if !(is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x2Bu8 || b == 0x2Du8 || b == 0x2Eu8) {
+            fail Error.InvalidUrl("invalid protocol character")
+        }
+        out.push_byte(ascii_lower(b))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG `#canonicalize-a-username`.
+pub fn canonicalize_username(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    percent_encode_str(value, .Userinfo)
+}
+
+/// WHATWG `#canonicalize-a-password`.
+pub fn canonicalize_password(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    percent_encode_str(value, .Userinfo)
+}
+
+/// WHATWG `#canonicalize-a-hostname` (matching `url::quirks::set_hostname` on `http://dummy.test`).
+pub fn canonicalize_hostname(value: str) -> str fails { Error } {
+    if value.is_empty() {
+        return ""
+    }
+    let stripped: Vec<u8> = strip_tabs_newlines(value)
+    let bytes: [u8] = stripped.view_of()
+    // Stop at '/', '\\', '?', '#' (matching `url::quirks::set_hostname` on special http URL)
+    let end: u64 = 0u64
+    while end < bytes.len() {
+        let b: u8 = bytes[end]
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x3Fu8 || b == 0x23u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end == 0u64 {
+        fail Error.InvalidHostname
+    }
+    canonicalize_special_host(bytes[0u64..end])?
+}
+
+/// WHATWG `#canonicalize-an-ipv6-hostname`.
+pub fn canonicalize_ipv6_hostname(value: str) -> str fails { Error } {
+    let bytes: [u8] = value
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if !(is_ascii_hexdigit(b) || b == 0x5Bu8 || b == 0x5Du8 || b == 0x3Au8) {
+            fail Error.InvalidIpv6Address
+        }
+        out.push_byte(ascii_lower(b))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// WHATWG `#canonicalize-a-port` (matching `url::quirks::set_port`).
+pub fn canonicalize_port(value: str, protocol: Option<str>) -> str fails { Error } {
+    if value.is_empty() {
+        return ""
+    }
+    let stripped: Vec<u8> = strip_tabs_newlines(value)
+    let bytes: [u8] = stripped.view_of()
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return ""
+    }
+    // `url::quirks::set_port` parses leading ASCII digits up to the first non-digit
+    // (erroring if there are zero leading digits or value > 65535).
+    let i: u64 = 0u64
+    let port_num: u64 = 0u64
+    let saw_digit: bool = false
+    while i < n && is_ascii_digit(bytes[i]) {
+        saw_digit = true
+        port_num = port_num * 10u64 + (bytes[i] - 0x30u8).to_u64()
+        if port_num > 65535u64 {
+            fail Error.InvalidPort
+        }
+        i += 1u64
+    }
+    if !saw_digit {
+        fail Error.InvalidPort
+    }
+    let port_str: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    port_str.push_u64(port_num)
+    let canonical: str = port_str.to_str() ?? ""
+    if protocol is .Some(p) {
+        if !p.is_empty() {
+            if special_scheme_default_port(p) is .Some(def_p) {
+                if canonical == def_p {
+                    return ""
+                }
+            }
+        }
+    }
+    canonical
+}
+
+/// WHATWG `#canonicalize-a-pathname`.
+pub fn canonicalize_pathname(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    let leading_slash: bool = value.starts_with("/")
+    let modified: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len() + 2u64)
+    if !leading_slash {
+        modified.push_str("/-")
+    }
+    modified.push_str(value)
+    let path: str = normalize_hierarchical_path(modified.view_of(), true)
+    if !leading_slash && path.starts_with("/-") {
+        let rest: view str = path[2u64..path.len()]
+        return rest.to_owned()
+    }
+    path
+}
+
+/// WHATWG `#canonicalize-an-opaque-pathname`.
+pub fn canonicalize_opaque_pathname(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    percent_encode_str(value, .C0Control)
+}
+
+/// WHATWG `#canonicalize-a-search`.
+pub fn canonicalize_search(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    percent_encode_str(value, .SpecialQuery)
+}
+
+/// WHATWG `#canonicalize-a-hash`.
+pub fn canonicalize_hash(value: str) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    percent_encode_str(value, .Fragment)
+}
+
+/// Dispatches component canonicalization by `CanonKind`.
+pub fn canonicalize_component_value(kind: CanonKind, value: str) -> str fails { Error } {
+    match kind {
+        .Protocol => canonicalize_protocol(value)?
+        .Username => canonicalize_username(value)
+        .Password => canonicalize_password(value)
+        .Hostname => canonicalize_hostname(value)?
+        .Ipv6Hostname => canonicalize_ipv6_hostname(value)?
+        .Port => canonicalize_port(value, .None)?
+        .Pathname => canonicalize_pathname(value)
+        .OpaquePathname => canonicalize_opaque_pathname(value)
+        .Search => canonicalize_search(value)
+        .Hash => canonicalize_hash(value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. WHATWG `process_*_init` Functions
+// ---------------------------------------------------------------------------
+
+pub fn process_protocol_init(value: str, kind: ProcessKind) -> str fails { Error } {
+    let stripped: view str = if value.ends_with(":") {
+        value[0u64..value.len() - 1u64]
+    } else {
+        value[0u64..value.len()]
+    }
+    match kind {
+        .Pattern => stripped.to_owned()
+        .Url => canonicalize_protocol(stripped)?
+    }
+}
+
+pub fn process_username_init(value: str, kind: ProcessKind) -> str {
+    match kind {
+        .Pattern => value.clone()
+        .Url => canonicalize_username(value)
+    }
+}
+
+pub fn process_password_init(value: str, kind: ProcessKind) -> str {
+    match kind {
+        .Pattern => value.clone()
+        .Url => canonicalize_password(value)
+    }
+}
+
+pub fn process_hostname_init(value: str, kind: ProcessKind) -> str fails { Error } {
+    match kind {
+        .Pattern => value.clone()
+        .Url => canonicalize_hostname(value)?
+    }
+}
+
+pub fn process_port_init(port_value: str, protocol_value: Option<str>, kind: ProcessKind) -> str fails { Error } {
+    match kind {
+        .Pattern => port_value.clone()
+        .Url => canonicalize_port(port_value, protocol_value)?
+    }
+}
+
+pub fn process_pathname_init(pathname_value: str, protocol_value: Option<str>, kind: ProcessKind) -> str {
+    match kind {
+        .Pattern => pathname_value.clone()
+        .Url => {
+            let is_non_opaque: bool = match protocol_value {
+                .Some(p) => p.is_empty() || is_special_scheme(p) || pathname_value.starts_with("/")
+                .None => pathname_value.starts_with("/")
+            }
+            if is_non_opaque {
+                canonicalize_pathname(pathname_value)
+            } else {
+                canonicalize_opaque_pathname(pathname_value)
+            }
+        }
+    }
+}
+
+pub fn process_search_init(value: str, kind: ProcessKind) -> str {
+    let stripped: view str = if value.starts_with("?") {
+        value[1u64..value.len()]
+    } else {
+        value[0u64..value.len()]
+    }
+    match kind {
+        .Pattern => stripped.to_owned()
+        .Url => canonicalize_search(stripped.to_owned())
+    }
+}
+
+pub fn process_hash_init(value: str, kind: ProcessKind) -> str {
+    let stripped: view str = if value.starts_with("#") {
+        value[1u64..value.len()]
+    } else {
+        value[0u64..value.len()]
+    }
+    match kind {
+        .Pattern => stripped.to_owned()
+        .Url => canonicalize_hash(stripped.to_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Self-Contained WHATWG URL Parser (`ParsedUrl.parse`, `parse_with_base`)
+// ---------------------------------------------------------------------------
+
+/// Parses an absolute WHATWG URL string into its 8 canonical components.
+pub fn ParsedUrl.parse(input: str) -> ParsedUrl fails { Error } {
+    parse_url_internal(input, .None)?
+}
+
+/// Parses a relative or absolute WHATWG URL string against `base_url`.
+pub fn ParsedUrl.parse_with_base(input: str, base_url: str) -> ParsedUrl fails { Error } {
+    let base: ParsedUrl = parse_url_internal(base_url, .None)?
+    parse_url_internal(input, .Some(base))?
+}
+
+priv fn parse_authority_into(
+    auth: [u8],
+    scheme: str,
+    special: bool,
+) -> (str, str, str, str) fails { Error } {
+    let n: u64 = auth.len()
+    // Find last '@' for userinfo
+    let at_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if auth[i] == 0x40u8 {
+            at_pos = .Some(i)
+        }
+        i += 1u64
+    }
+
+    let username: str = ""
+    let password: str = ""
+    let host_port_start: u64 = 0u64
+
+    if at_pos is .Some(at) {
+        host_port_start = at + 1u64
+        // Split userinfo on first ':'
+        let colon: Option<u64> = .None
+        let u: u64 = 0u64
+        while u < at {
+            if auth[u] == 0x3Au8 {
+                colon = .Some(u)
+                break
+            }
+            u += 1u64
+        }
+        if colon is .Some(c) {
+            let ub: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c)
+            percent_encode_bytes_into(auth[0u64..c], .Userinfo, mut ub)
+            username = ub.to_str() ?? ""
+            let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(at - c - 1u64)
+            percent_encode_bytes_into(auth[c + 1u64..at], .Userinfo, mut pb)
+            password = pb.to_str() ?? ""
+        } else {
+            let ub: std.bytes.Bytes = std.bytes.Bytes.with_capacity(at)
+            percent_encode_bytes_into(auth[0u64..at], .Userinfo, mut ub)
+            username = ub.to_str() ?? ""
+        }
+    }
+
+    let hp: [u8] = auth[host_port_start..n]
+    let hplen: u64 = hp.len()
+    let host_slice: [u8] = hp
+    let port_slice: [u8] = hp[hplen..hplen]
+
+    if hplen > 0u64 && hp[0u64] == 0x5Bu8 {
+        // IPv6 host: scan to ']'
+        let close: Option<u64> = .None
+        let j: u64 = 1u64
+        while j < hplen {
+            if hp[j] == 0x5Du8 {
+                close = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        let .Some(cb) = close else {
+            fail Error.InvalidIpv6Address
+        }
+        host_slice = hp[0u64..cb + 1u64]
+        if cb + 1u64 < hplen {
+            if hp[cb + 1u64] != 0x3Au8 {
+                fail Error.InvalidUrl("unexpected character after IPv6 literal")
+            }
+            port_slice = hp[cb + 2u64..hplen]
+        }
+    } else {
+        // Find first ':'
+        let j: u64 = 0u64
+        while j < hplen {
+            if hp[j] == 0x3Au8 {
+                host_slice = hp[0u64..j]
+                port_slice = hp[j + 1u64..hplen]
+                break
+            }
+            j += 1u64
+        }
+    }
+
+    let hostname: str = if scheme == "file" {
+        if host_slice.len() == 0u64 {
+            ""
+        } else {
+            let h: str = canonicalize_special_host(host_slice)?
+            if h == "localhost" { "" } else { h }
+        }
+    } else if special {
+        canonicalize_special_host(host_slice)?
+    } else if host_slice.len() == 0u64 {
+        ""
+    } else {
+        canonicalize_opaque_host(host_slice)?
+    }
+
+    let port: str = ""
+    if port_slice.len() > 0u64 {
+        if scheme == "file" {
+            fail Error.InvalidPort
+        }
+        let port_num: u64 = 0u64
+        let k: u64 = 0u64
+        while k < port_slice.len() {
+            let b: u8 = port_slice[k]
+            if !is_ascii_digit(b) {
+                fail Error.InvalidPort
+            }
+            port_num = port_num * 10u64 + (b - 0x30u8).to_u64()
+            if port_num > 65535u64 {
+                fail Error.InvalidPort
+            }
+            k += 1u64
+        }
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        pb.push_u64(port_num)
+        let ps: str = pb.to_str() ?? ""
+        if special_scheme_default_port(scheme) is .Some(def_p) {
+            if ps != def_p {
+                port = ps
+            }
+        } else {
+            port = ps
+        }
+    }
+
+    (username, password, hostname, port)
+}
+
+priv fn parse_url_internal(raw_input: str, base_opt: Option<ParsedUrl>) -> ParsedUrl fails { Error } {
+    // 1. Trim leading/trailing C0 & space, strip internal tab/CR/LF
+    let raw_b: [u8] = raw_input
+    let t_start: u64 = 0u64
+    let t_end: u64 = raw_b.len()
+    while t_start < t_end && is_c0_or_space(raw_b[t_start]) {
+        t_start += 1u64
+    }
+    while t_end > t_start && is_c0_or_space(raw_b[t_end - 1u64]) {
+        t_end -= 1u64
+    }
+    let clean_vec: Vec<u8> = strip_tabs_newlines(raw_b[t_start..t_end])
+    let bytes: [u8] = clean_vec.view_of()
+    let n: u64 = bytes.len()
+
+    // 2. Try to detect leading scheme: [A-Za-z][A-Za-z0-9+.-]*:
+    let detected_scheme: Option<str> = .None
+    let after_scheme: u64 = 0u64
+    if n > 0u64 && is_ascii_alpha(bytes[0u64]) {
+        let i: u64 = 1u64
+        while i < n && (is_ascii_alpha(bytes[i]) || is_ascii_digit(bytes[i])
+            || bytes[i] == 0x2Bu8 || bytes[i] == 0x2Du8 || bytes[i] == 0x2Eu8)
+        {
+            i += 1u64
+        }
+        if i < n && bytes[i] == 0x3Au8 {
+            let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i)
+            let k: u64 = 0u64
+            while k < i {
+                sb.push_byte(ascii_lower(bytes[k]))
+                k += 1u64
+            }
+            detected_scheme = .Some(sb.to_str() ?? "")
+            after_scheme = i + 1u64
+        }
+    }
+
+    // 3. Handle relative URLs (no scheme, or same special scheme without '//')
+    if detected_scheme is .None {
+        let .Some(base) = base_opt else {
+            fail Error.InvalidUrl("relative URL without a base")
+        }
+        return resolve_relative_url(bytes, base)?
+    }
+
+    let .Some(scheme) = detected_scheme else {
+        fail Error.InvalidUrl("missing scheme")
+    }
+    let special: bool = is_special_scheme(scheme)
+
+    // Same special scheme relative URL (e.g. `http:foo/bar` against `http://example.com/a/b`)
+    if special && scheme != "file" {
+        if base_opt is .Some(base) {
+            if base.protocol == scheme {
+                let is_abs_auth: bool = after_scheme + 1u64 < n
+                    && (bytes[after_scheme] == 0x2Fu8 || bytes[after_scheme] == 0x5Cu8)
+                    && (bytes[after_scheme + 1u64] == 0x2Fu8 || bytes[after_scheme + 1u64] == 0x5Cu8)
+                if !is_abs_auth {
+                    return resolve_relative_url(bytes[after_scheme..n], base)?
+                }
+            }
+        }
+    }
+
+    // 4. Split off fragment ('#') and query ('?')
+    let pos: u64 = after_scheme
+
+    if scheme == "file" {
+        // file://[host]/path or file:/path or file:path
+        let slashes: u64 = 0u64
+        while pos < n && (bytes[pos] == 0x2Fu8 || bytes[pos] == 0x5Cu8) && slashes < 2u64 {
+            pos += 1u64
+            slashes += 1u64
+        }
+        let hostname: str = ""
+        if slashes == 2u64 {
+            let h_end: u64 = pos
+            while h_end < n && bytes[h_end] != 0x2Fu8 && bytes[h_end] != 0x5Cu8
+                && bytes[h_end] != 0x3Fu8 && bytes[h_end] != 0x23u8
+            {
+                h_end += 1u64
+            }
+            if h_end > pos {
+                let (_, _, h, _) = parse_authority_into(bytes[pos..h_end], scheme, true)?
+                hostname = h
+            }
+            pos = h_end
+        }
+        let (path_raw, q_raw, h_raw) = split_path_query_hash(bytes[pos..n])
+        let pathname: str = normalize_hierarchical_path(path_raw, true)
+        let search: str = encode_opt_slice(q_raw, .Query)
+        let hash: str = encode_opt_slice(h_raw, .Fragment)
+        return ParsedUrl {
+            protocol: scheme,
+            username: "",
+            password: "",
+            hostname,
+            port: "",
+            pathname,
+            search,
+            hash,
+            cannot_be_a_base: false,
+        }
+    }
+
+    if special {
+        // Skip any number of leading '/' or '\' after `scheme:`
+        while pos < n && (bytes[pos] == 0x2Fu8 || bytes[pos] == 0x5Cu8) {
+            pos += 1u64
+        }
+        let auth_end: u64 = pos
+        while auth_end < n && bytes[auth_end] != 0x2Fu8 && bytes[auth_end] != 0x5Cu8
+            && bytes[auth_end] != 0x3Fu8 && bytes[auth_end] != 0x23u8
+        {
+            auth_end += 1u64
+        }
+        let (username, password, hostname, port) = parse_authority_into(bytes[pos..auth_end], scheme, true)?
+        let (path_raw, q_raw, h_raw) = split_path_query_hash(bytes[auth_end..n])
+        let pathname: str = if path_raw.len() == 0u64 {
+            "/"
+        } else {
+            normalize_hierarchical_path(path_raw, true)
+        }
+        let search: str = encode_opt_slice(q_raw, .SpecialQuery)
+        let hash: str = encode_opt_slice(h_raw, .Fragment)
+        return ParsedUrl {
+            protocol: scheme,
+            username,
+            password,
+            hostname,
+            port,
+            pathname,
+            search,
+            hash,
+            cannot_be_a_base: false,
+        }
+    }
+
+    // Non-special scheme
+    if pos + 1u64 < n && bytes[pos] == 0x2Fu8 && bytes[pos + 1u64] == 0x2Fu8 {
+        pos += 2u64
+        let auth_end: u64 = pos
+        while auth_end < n && bytes[auth_end] != 0x2Fu8
+            && bytes[auth_end] != 0x3Fu8 && bytes[auth_end] != 0x23u8
+        {
+            auth_end += 1u64
+        }
+        let (username, password, hostname, port) = parse_authority_into(bytes[pos..auth_end], scheme, false)?
+        let (path_raw, q_raw, h_raw) = split_path_query_hash(bytes[auth_end..n])
+        let pathname: str = if path_raw.len() == 0u64 {
+            ""
+        } else {
+            normalize_hierarchical_path(path_raw, false)
+        }
+        let search: str = encode_opt_slice(q_raw, .Query)
+        let hash: str = encode_opt_slice(h_raw, .Fragment)
+        return ParsedUrl {
+            protocol: scheme,
+            username,
+            password,
+            hostname,
+            port,
+            pathname,
+            search,
+            hash,
+            cannot_be_a_base: false,
+        }
+    }
+
+    // Non-special scheme without `//`
+    let (path_raw, q_raw, h_raw) = split_path_query_hash(bytes[pos..n])
+    let search: str = encode_opt_slice(q_raw, .Query)
+    let hash: str = encode_opt_slice(h_raw, .Fragment)
+    if path_raw.len() > 0u64 && path_raw[0u64] == 0x2Fu8 {
+        let pathname: str = normalize_hierarchical_path(path_raw, false)
+        return ParsedUrl {
+            protocol: scheme,
+            username: "",
+            password: "",
+            hostname: "",
+            port: "",
+            pathname,
+            search,
+            hash,
+            cannot_be_a_base: false,
+        }
+    }
+    let op_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path_raw.len())
+    percent_encode_bytes_into(path_raw, .C0Control, mut op_buf)
+    ParsedUrl {
+        protocol: scheme,
+        username: "",
+        password: "",
+        hostname: "",
+        port: "",
+        pathname: op_buf.to_str() ?? "",
+        search,
+        hash,
+        cannot_be_a_base: true,
+    }
+}
+
+priv fn split_path_query_hash(rest: [u8]) -> ([u8], Option<[u8]>, Option<[u8]>) {
+    let n: u64 = rest.len()
+    let q_idx: Option<u64> = .None
+    let h_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = rest[i]
+        if b == 0x23u8 {
+            h_idx = .Some(i)
+            break
+        }
+        if b == 0x3Fu8 && q_idx.is_none() {
+            q_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let path_end: u64 = match q_idx {
+        .Some(q) => q
+        .None => match h_idx {
+            .Some(h) => h
+            .None => n
+        }
+    }
+    let q_slice: Option<[u8]> = match q_idx {
+        .Some(q) => {
+            let q_end: u64 = h_idx ?? n
+            .Some(rest[q + 1u64..q_end])
+        }
+        .None => .None
+    }
+    let h_slice: Option<[u8]> = match h_idx {
+        .Some(h) => .Some(rest[h + 1u64..n])
+        .None => .None
+    }
+    (rest[0u64..path_end], q_slice, h_slice)
+}
+
+priv fn encode_opt_slice(opt: Option<[u8]>, set: EncodeSet) -> str {
+    match opt {
+        .Some(s) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+            percent_encode_bytes_into(s, set, mut out)
+            out.to_str() ?? ""
+        }
+        .None => ""
+    }
+}
+
+priv fn resolve_relative_url(bytes: [u8], base: ParsedUrl) -> ParsedUrl fails { Error } {
+    let n: u64 = bytes.len()
+    let special: bool = is_special_scheme(base.protocol)
+    let q_set: EncodeSet = if special { .SpecialQuery } else { .Query }
+
+    if n == 0u64 {
+        return ParsedUrl {
+            protocol: base.protocol.clone(),
+            username: base.username.clone(),
+            password: base.password.clone(),
+            hostname: base.hostname.clone(),
+            port: base.port.clone(),
+            pathname: base.pathname.clone(),
+            search: base.search.clone(),
+            hash: "",
+            cannot_be_a_base: base.cannot_be_a_base,
+        }
+    }
+
+    if bytes[0u64] == 0x23u8 {
+        let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 1u64)
+        percent_encode_bytes_into(bytes[1u64..n], .Fragment, mut hb)
+        return ParsedUrl {
+            protocol: base.protocol.clone(),
+            username: base.username.clone(),
+            password: base.password.clone(),
+            hostname: base.hostname.clone(),
+            port: base.port.clone(),
+            pathname: base.pathname.clone(),
+            search: base.search.clone(),
+            hash: hb.to_str() ?? "",
+            cannot_be_a_base: base.cannot_be_a_base,
+        }
+    }
+
+    if base.cannot_be_a_base {
+        fail Error.InvalidUrl("cannot resolve relative URL against opaque base URL")
+    }
+
+    if bytes[0u64] == 0x3Fu8 {
+        let (_, q_raw, h_raw) = split_path_query_hash(bytes)
+        return ParsedUrl {
+            protocol: base.protocol.clone(),
+            username: base.username.clone(),
+            password: base.password.clone(),
+            hostname: base.hostname.clone(),
+            port: base.port.clone(),
+            pathname: base.pathname.clone(),
+            search: encode_opt_slice(q_raw, q_set),
+            hash: encode_opt_slice(h_raw, .Fragment),
+            cannot_be_a_base: false,
+        }
+    }
+
+    // Protocol-relative `//host/...` (or `\\` / `/\` for special schemes)
+    if n >= 2u64
+        && (bytes[0u64] == 0x2Fu8 || (special && bytes[0u64] == 0x5Cu8))
+        && (bytes[1u64] == 0x2Fu8 || (special && bytes[1u64] == 0x5Cu8))
+    {
+        let pos: u64 = 2u64
+        let auth_end: u64 = pos
+        while auth_end < n && bytes[auth_end] != 0x2Fu8 && !(special && bytes[auth_end] == 0x5Cu8)
+            && bytes[auth_end] != 0x3Fu8 && bytes[auth_end] != 0x23u8
+        {
+            auth_end += 1u64
+        }
+        let (username, password, hostname, port) = parse_authority_into(bytes[pos..auth_end], base.protocol, special)?
+        let (path_raw, q_raw, h_raw) = split_path_query_hash(bytes[auth_end..n])
+        let pathname: str = if path_raw.len() == 0u64 {
+            if special { "/" } else { "" }
+        } else {
+            normalize_hierarchical_path(path_raw, special)
+        }
+        return ParsedUrl {
+            protocol: base.protocol.clone(),
+            username,
+            password,
+            hostname,
+            port,
+            pathname,
+            search: encode_opt_slice(q_raw, q_set),
+            hash: encode_opt_slice(h_raw, .Fragment),
+            cannot_be_a_base: false,
+        }
+    }
+
+    let (path_raw, q_raw, h_raw) = split_path_query_hash(bytes)
+    let search: str = encode_opt_slice(q_raw, q_set)
+    let hash: str = encode_opt_slice(h_raw, .Fragment)
+
+    // Root-relative `/path`
+    if path_raw.len() > 0u64 && (path_raw[0u64] == 0x2Fu8 || (special && path_raw[0u64] == 0x5Cu8)) {
+        let pathname: str = normalize_hierarchical_path(path_raw, special)
+        return ParsedUrl {
+            protocol: base.protocol.clone(),
+            username: base.username.clone(),
+            password: base.password.clone(),
+            hostname: base.hostname.clone(),
+            port: base.port.clone(),
+            pathname,
+            search,
+            hash,
+            cannot_be_a_base: false,
+        }
+    }
+
+    // Relative path: append to base directory
+    let bp: [u8] = base.pathname
+    let last_slash: Option<u64> = .None
+    let j: u64 = 0u64
+    while j < bp.len() {
+        if bp[j] == 0x2Fu8 {
+            last_slash = .Some(j)
+        }
+        j += 1u64
+    }
+    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bp.len() + path_raw.len() + 2u64)
+    if last_slash is .Some(ls) {
+        joined.push_bytes(bp[0u64..ls + 1u64])
+    } else {
+        joined.push_byte(0x2Fu8)
+    }
+    joined.push_bytes(path_raw)
+    let pathname: str = normalize_hierarchical_path(joined.view_of(), special)
+    ParsedUrl {
+        protocol: base.protocol.clone(),
+        username: base.username.clone(),
+        password: base.password.clone(),
+        hostname: base.hostname.clone(),
+        port: base.port.clone(),
+        pathname,
+        search,
+        hash,
+        cannot_be_a_base: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Zero-Allocation Canonical ASCII URL Fast Splitter (`try_split_canonical_url`)
+// ---------------------------------------------------------------------------
+
+/// Attempts to split an already-canonical ASCII HTTP/HTTPS/WS/WSS/FTP URL
+/// into 8 stack-only byte spans with **0 heap allocations**.
+///
+/// Returns `.None` whenever the URL requires full WHATWG normalization
+/// (uppercase scheme/host, non-ASCII/IDNA, percent-encoding, `.` or `..` dot
+/// segments, backslashes, userinfo needing encoding, default-port elision,
+/// IPv4/IPv6 canonicalization, or non-special schemes), allowing callers to
+/// fall back seamlessly to `ParsedUrl.parse`.
+pub fn try_split_canonical_url(raw: [u8]) -> Option<UrlSpans> {
+    let n: u64 = raw.len()
+    if n < 8u64 {
+        return .None
+    }
+    // 1. Scan lowercase ASCII special scheme + "://"
+    let i: u64 = 0u64
+    while i < n && i < 6u64 {
+        let b: u8 = raw[i]
+        if b == 0x3Au8 {
+            break
+        }
+        if b < 0x61u8 || b > 0x7Au8 {
+            return .None
+        }
+        i += 1u64
+    }
+    if i < 2u64 || i + 3u64 > n || raw[i] != 0x3Au8 || raw[i + 1u64] != 0x2Fu8 || raw[i + 2u64] != 0x2Fu8 {
+        return .None
+    }
+    let proto_end: u64 = i
+    // Only fast-path http(4), https(5), ws(2), wss(3), ftp(3)
+    let def_port: u64 = if proto_end == 5u64
+        && raw[0u64] == 0x68u8 && raw[1u64] == 0x74u8 && raw[2u64] == 0x74u8
+        && raw[3u64] == 0x70u8 && raw[4u64] == 0x73u8
+    {
+        443u64
+    } else if proto_end == 4u64
+        && raw[0u64] == 0x68u8 && raw[1u64] == 0x74u8 && raw[2u64] == 0x74u8
+        && raw[3u64] == 0x70u8
+    {
+        80u64
+    } else if proto_end == 3u64 && raw[0u64] == 0x77u8 && raw[1u64] == 0x73u8 && raw[2u64] == 0x73u8 {
+        443u64
+    } else if proto_end == 2u64 && raw[0u64] == 0x77u8 && raw[1u64] == 0x73u8 {
+        80u64
+    } else if proto_end == 3u64 && raw[0u64] == 0x66u8 && raw[1u64] == 0x74u8 && raw[2u64] == 0x70u8 {
+        21u64
+    } else {
+        return .None
+    }
+
+    let pos: u64 = proto_end + 3u64
+    let host_start: u64 = pos
+    let host_end: u64 = pos
+    let port_start: u64 = 0u64
+    let port_end: u64 = 0u64
+    let last_label_start: u64 = pos
+    let last_label_all_digits: bool = true
+
+    // 2. Scan canonical lowercase hostname (bail on userinfo '@', IPv6 '[', '%', uppercase, non-ASCII)
+    while pos < n {
+        let b: u8 = raw[pos]
+        if b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 || b == 0x3Au8 {
+            break
+        }
+        if b == 0x2Eu8 {
+            last_label_start = pos + 1u64
+            last_label_all_digits = true
+            pos += 1u64
+            continue
+        }
+        if (b >= 0x61u8 && b <= 0x7Au8) || b == 0x2Du8 || b == 0x5Fu8 {
+            last_label_all_digits = false
+            pos += 1u64
+            continue
+        }
+        if b >= 0x30u8 && b <= 0x39u8 {
+            pos += 1u64
+            continue
+        }
+        // Any '@', '[', '%', uppercase, backslash, non-ASCII, etc. -> slow path
+        return .None
+    }
+    host_end = pos
+    if host_end == host_start {
+        return .None
+    }
+    // If host ends in a numeric label (potential IPv4 / octal / hex), take slow path
+    if last_label_all_digits && last_label_start < host_end {
+        return .None
+    }
+
+    // 3. Optional `:port`
+    if pos < n && raw[pos] == 0x3Au8 {
+        pos += 1u64
+        port_start = pos
+        let port_num: u64 = 0u64
+        while pos < n && raw[pos] >= 0x30u8 && raw[pos] <= 0x39u8 {
+            if pos == port_start && raw[pos] == 0x30u8 && pos + 1u64 < n && raw[pos + 1u64] >= 0x30u8 && raw[pos + 1u64] <= 0x39u8 {
+                return .None // leading zero like :080
+            }
+            port_num = port_num * 10u64 + (raw[pos] - 0x30u8).to_u64()
+            if port_num > 65535u64 {
+                return .None
+            }
+            pos += 1u64
+        }
+        port_end = pos
+        if port_end == port_start {
+            return .None // empty port after ':'
+        }
+        if port_num == def_port {
+            return .None // default port must be elided
+        }
+        if pos < n && raw[pos] != 0x2Fu8 && raw[pos] != 0x3Fu8 && raw[pos] != 0x23u8 {
+            return .None
+        }
+    }
+
+    // 4. Pathname
+    let path_start: u64 = pos
+    let path_end: u64 = pos
+    let implicit_root: bool = false
+    if pos < n && raw[pos] == 0x2Fu8 {
+        let seg_start: u64 = pos + 1u64
+        pos += 1u64
+        while pos < n {
+            let b: u8 = raw[pos]
+            if b == 0x3Fu8 || b == 0x23u8 {
+                break
+            }
+            if b == 0x5Cu8 || should_percent_encode(b, .Path) {
+                return .None
+            }
+            if b == 0x2Fu8 {
+                let slen: u64 = pos - seg_start
+                if (slen == 1u64 && raw[seg_start] == 0x2Eu8)
+                    || (slen == 2u64 && raw[seg_start] == 0x2Eu8 && raw[seg_start + 1u64] == 0x2Eu8)
+                    || (slen >= 3u64 && slen <= 6u64 && (raw[seg_start] == 0x25u8 || raw[seg_start] == 0x2Eu8)
+                        && (is_single_dot_seg(raw[seg_start..pos]) || is_double_dot_seg(raw[seg_start..pos])))
+                {
+                    return .None
+                }
+                seg_start = pos + 1u64
+            }
+            pos += 1u64
+        }
+        let slen: u64 = pos - seg_start
+        if (slen == 1u64 && raw[seg_start] == 0x2Eu8)
+            || (slen == 2u64 && raw[seg_start] == 0x2Eu8 && raw[seg_start + 1u64] == 0x2Eu8)
+            || (slen >= 3u64 && slen <= 6u64 && (raw[seg_start] == 0x25u8 || raw[seg_start] == 0x2Eu8)
+                && (is_single_dot_seg(raw[seg_start..pos]) || is_double_dot_seg(raw[seg_start..pos])))
+        {
+            return .None
+        }
+        path_end = pos
+    } else if pos == n || raw[pos] == 0x3Fu8 || raw[pos] == 0x23u8 {
+        implicit_root = true
+    } else {
+        return .None
+    }
+
+    // 5. Optional `?search`
+    let search_start: u64 = 0u64
+    let search_end: u64 = 0u64
+    if pos < n && raw[pos] == 0x3Fu8 {
+        pos += 1u64
+        search_start = pos
+        while pos < n && raw[pos] != 0x23u8 {
+            if should_percent_encode(raw[pos], .SpecialQuery) {
+                return .None
+            }
+            pos += 1u64
+        }
+        search_end = pos
+    }
+
+    // 6. Optional `#hash`
+    let hash_start: u64 = 0u64
+    let hash_end: u64 = 0u64
+    if pos < n && raw[pos] == 0x23u8 {
+        pos += 1u64
+        hash_start = pos
+        while pos < n {
+            if should_percent_encode(raw[pos], .Fragment) {
+                return .None
+            }
+            pos += 1u64
+        }
+        hash_end = pos
+    }
+
+    .Some(UrlSpans {
+        proto_start: 0u32,
+        proto_end: proto_end.to_u32(),
+        user_start: 0u32,
+        user_end: 0u32,
+        pass_start: 0u32,
+        pass_end: 0u32,
+        host_start: host_start.to_u32(),
+        host_end: host_end.to_u32(),
+        port_start: port_start.to_u32(),
+        port_end: port_end.to_u32(),
+        path_start: path_start.to_u32(),
+        path_end: path_end.to_u32(),
+        search_start: search_start.to_u32(),
+        search_end: search_end.to_u32(),
+        hash_start: hash_start.to_u32(),
+        hash_end: hash_end.to_u32(),
+        implicit_root_path: implicit_root,
+    })
+}
