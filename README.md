@@ -1,8 +1,18 @@
 # `urlpattern` — Pure Blood WHATWG URLPattern Parser, Compiler & Matcher
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/urlpattern@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/urlpattern/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/urlpattern/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/urlpattern@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/urlpattern/](https://blood-libs.github.io/urlpattern/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.597 ms | 7.448 ms | **Blood 12.47× faster** |
+| WASM32 `Oz` gz | 56.1 KiB | 384.7 KiB | -85% |
+| Native ELF / RSS | 333.8 KiB / 2200 KiB | 2057.4 KiB / 8016 KiB | -84% ELF |
+| LLVM Tests | 37/37 passed (1.45s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-dependency implementation of the **WHATWG URLPattern API** in pure
 **Blood `v0.0.26`** with full semantic parity against Deno's
@@ -115,7 +125,7 @@ if route.exec_url(url) is .Some(res) {
 let repo: urlpattern.UrlPattern = urlpattern.UrlPattern.parse(
     "https://github.com/:org/:repo/:tab?"
 )?
-if repo.exec_url("https://github.com/blood-libs/urlpattern") is .Some(r) {
+if repo.exec_url("https://github.com/Blood-Libs/urlpattern") is .Some(r) {
     assert r.pathname.group("org") == .Some("blood-libs")
     assert r.pathname.group("repo") == .Some("urlpattern")
     assert r.pathname.has_group("tab")
