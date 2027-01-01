@@ -1,0 +1,30 @@
+# urlpattern (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep WHATWG URLPattern parser, compiler & 4-tier matcher (Literal/SingleCapture/SegmentChain/PikeVM): 351/351 WPT tests, @budget(max_heap_allocs: 0) & Deno urlpattern 0.6.0 parity
+
+- Version: v0.1.0
+- Package name: urlpattern
+- Install: `blood pkg add github:Blood-Libs/urlpattern@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/urlpattern
+- Docs: https://blood-libs.github.io/urlpattern/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.597 ms vs Rust 7.448 ms (12.47x Rust/Blood)
+- WASM32: Blood 1.392 ms vs Rust 9.151 ms
+- Native ELF: Blood 333.8 KiB vs Rust 2057.4 KiB (-84%)
+- Peak RSS: Blood 2200 KiB vs Rust 8016 KiB (-73%)
+
+## Modules (9 source files, 18335 LOC, 38 pub fn)
+- `constructor_parser.blood` (352 LOC, 1 pub fn, 0 pub types)
+- `matcher.blood` (870 LOC, 1 pub fn, 4 pub types)
+- `parser.blood` (512 LOC, 5 pub fn, 1 pub types)
+- `regex_engine.blood` (1559 LOC, 4 pub fn, 3 pub types)
+- `tokenizer.blood` (216 LOC, 1 pub fn, 1 pub types)
+- `types.blood` (371 LOC, 0 pub fn, 16 pub types)
+- `unicode_id.blood` (331 LOC, 1 pub fn, 0 pub types)
+- `url_canon.blood` (1968 LOC, 24 pub fn, 0 pub types)
+- `urlpattern.blood` (696 LOC, 1 pub fn, 2 pub types)
